@@ -137,7 +137,15 @@ Both this and `-rate-limit` apply to the native API *and* the E2B-compatible
 surface. On the E2B surface the rate limit counts every envd call — file
 operations and commands included — not just control-plane requests.
 - `-rate-limit R` throttles requests/second per **user** token (admins exempt).
-  Env: `SANDRPOD_RATE_LIMIT`.
+  Env: `SANDRPOD_RATE_LIMIT`. A rate below 0.5 still serves one request at a
+  time (the bucket never holds less than one).
+- `-auth-fail-limit N` (off by default) refuses a client address for 10 minutes
+  after N wrong credentials within 10 minutes; while refused, even a correct
+  token from that address is not checked. It keys on the connection's own
+  address, so behind a reverse proxy every client shares the proxy's — enable it
+  only when the server is reached directly. Applies to the built-in token scheme
+  only. Env: `SANDRPOD_AUTH_FAIL_LIMIT`. The server also warns at startup when
+  `-token` is shorter than 24 characters.
 - Ownerless records (created before multi-token auth, or with auth off) stay
   visible to everyone, for upgrade smoothness.
 

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -952,9 +953,17 @@ func (s *Server) filesPermissionsHandler(w http.ResponseWriter, r *http.Request)
 	group := r.URL.Query().Get("group")
 	modeStr := r.URL.Query().Get("mode")
 
-	mode := os.FileMode(0644)
+	// No mode means "leave the mode alone", not 0644: a request that only
+	// changes the owner must not strip a script's execute bit.
+	var mode *os.FileMode
 	if modeStr != "" {
-		fmt.Sscanf(modeStr, "%o", &mode)
+		n, err := strconv.ParseUint(modeStr, 8, 32)
+		if err != nil || n > 0o7777 {
+			http.Error(w, "mode must be octal, e.g. 0644", http.StatusBadRequest)
+			return
+		}
+		m := os.FileMode(n)
+		mode = &m
 	}
 
 	if err := s.executor.SetFilePermissions(r.Context(), path, owner, group, mode); err != nil {

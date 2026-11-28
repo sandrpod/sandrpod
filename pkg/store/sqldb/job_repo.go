@@ -115,8 +115,15 @@ func (r *jobRepo) PollJobs(jobTimeout time.Duration, limit int) ([]*sandpod.Job,
 	var ids []string
 	for rows.Next() {
 		var id string
-		rows.Scan(&id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("store/sqlite: PollJobs scan: %w", err)
+		}
 		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("store/sqlite: PollJobs rows: %w", err)
 	}
 	rows.Close()
 

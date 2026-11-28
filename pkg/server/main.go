@@ -15,6 +15,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -76,6 +77,7 @@ var (
 	tlsCert       = ptr(os.Getenv("SANDRPOD_TLS_CERT"))
 	tlsKey        = ptr(os.Getenv("SANDRPOD_TLS_KEY"))
 	rateLimit     = ptr(float64(envInt("SANDRPOD_RATE_LIMIT")))
+	authFails     = ptr(envInt("SANDRPOD_AUTH_FAIL_LIMIT"))
 	maxPerOwner   = ptr(envInt("SANDRPOD_MAX_SANDBOXES_PER_OWNER"))
 )
 
@@ -126,6 +128,7 @@ func registerFlags(fs *flag.FlagSet) {
 	fs.StringVar(tlsCert, "tls-cert", *tlsCert, "TLS certificate file; with -tls-key serves HTTPS (env: SANDRPOD_TLS_CERT)")
 	fs.StringVar(tlsKey, "tls-key", *tlsKey, "TLS private key file (env: SANDRPOD_TLS_KEY)")
 	fs.Float64Var(rateLimit, "rate-limit", *rateLimit, "Requests/second per user token, 0 = unlimited (env: SANDRPOD_RATE_LIMIT)")
+	fs.IntVar(authFails, "auth-fail-limit", *authFails, "Refuse a client address for 10 minutes after this many wrong credentials in 10 minutes, 0 = off. Keys on the connection address: behind a reverse proxy every client shares the proxy's (env: SANDRPOD_AUTH_FAIL_LIMIT)")
 	fs.IntVar(maxPerOwner, "max-sandboxes-per-owner", *maxPerOwner, "Max concurrent sandboxes per user token (0 = unlimited, admins exempt; env: SANDRPOD_MAX_SANDBOXES_PER_OWNER)")
 }
 
@@ -186,6 +189,28 @@ func sandboxTombstoneKey(owner, display string) string { return owner + "\x00" +
 
 // apiRateLimit, when non-nil, throttles user-role tokens (see -rate-limit).
 var apiRateLimit *rateLimiter
+
+// authFailLimit, when non-nil, refuses an address after repeated wrong
+// credentials (see -auth-fail-limit).
+var authFailLimit *failLimiter
+
+// authFailWindow is both the counting window and how long a refusal lasts.
+const authFailWindow = 10 * time.Minute
+
+// peerAddr is the connection's own address, without the port. It is what the
+// auth-failure limit keys on: X-Forwarded-For is the client's to write.
+func peerAddr(r *http.Request) string {
+	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return h
+	}
+	return r.RemoteAddr
+}
+
+// presentsCredential reports whether a request carries a token at all. Only
+// those count as failures: an anonymous probe of an open route is not a guess.
+func presentsCredential(r *http.Request) bool {
+	return r.Header.Get("X-Sandrpod-Token") != "" || strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")
+}
 
 // envInt parses an integer env var, returning 0 when unset or malformed.
 func envInt(key string) int {
@@ -449,9 +474,28 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 		authenticator = cfg
 	}
 
+	// Repeated wrong credentials from one address are refused for a while
+	// (-auth-fail-limit). Only for the built-in token scheme: an embedding build
+	// brings its own authenticator and its own limits, and usually sits behind
+	// a proxy whose single address this would lock out for everyone.
+	failGate := authFailLimit
+	if cfg.Authenticator != nil {
+		failGate = nil
+	}
+
 	authMiddleware := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			peer := peerAddr(r)
+			presented := failGate != nil && presentsCredential(r)
+			if presented && failGate.locked(peer) {
+				w.Header().Set("Retry-After", strconv.Itoa(int(authFailWindow.Seconds())))
+				http.Error(w, "too many failed authentication attempts from this address", http.StatusTooManyRequests)
+				return
+			}
 			id, err := authenticator.Authenticate(r)
+			if presented && errors.Is(err, ErrUnauthenticated) {
+				failGate.fail(peer)
+			}
 			if err == nil {
 				// A worker credential is a machine's, and a machine has only a
 				// few reasons to call this API: enrol, handshake, say it is alive,
@@ -2505,6 +2549,13 @@ func Main() {
 		reg.set(toks)
 		cfg.Registry = reg
 		log.Printf("Loaded %d named token(s) from %s (hot-reload enabled)", len(toks), *tokensFile)
+	}
+	if *authFails > 0 {
+		authFailLimit = newFailLimiter(*authFails, authFailWindow)
+		log.Printf("Auth-failure limit enabled: %d wrong credentials per %v per address", *authFails, authFailWindow)
+	}
+	if *token != "" && len(*token) < 24 {
+		log.Printf("WARNING: the -token / SANDRPOD_TOKEN credential is %d characters long; an admin credential that short can be guessed. Use at least 32 random characters (e.g. `openssl rand -hex 32`).", len(*token))
 	}
 	if *rateLimit > 0 {
 		apiRateLimit = newRateLimiter(*rateLimit)

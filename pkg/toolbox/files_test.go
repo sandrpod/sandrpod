@@ -354,7 +354,7 @@ func TestExecutor_SetFilePermissions_ChangesMode(t *testing.T) {
 	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.SetFilePermissions(context.Background(), p, "", "", 0o600); err != nil {
+	if err := e.SetFilePermissions(context.Background(), p, "", "", ptrMode(0o600)); err != nil {
 		t.Fatalf("SetFilePermissions: %v", err)
 	}
 	info, err := os.Stat(p)

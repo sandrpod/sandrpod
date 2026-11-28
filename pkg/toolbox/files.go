@@ -15,7 +15,9 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sandrpod/sandrpod/pkg/homedir"
@@ -349,32 +351,77 @@ func (e *Executor) ReplaceInFiles(ctx context.Context, files []string, pattern, 
 	return results, nil
 }
 
-// SetFilePermissions sets the mode bits and optionally the owner/group of a file.
-func (e *Executor) SetFilePermissions(ctx context.Context, path, owner, group string, mode os.FileMode) error {
+// SetFilePermissions sets the mode bits (when mode is non-nil) and the owner
+// and group (when given, by name or numeric id) of a file.
+//
+// It used to report success for things it had not done: an owner given by name
+// was parsed as a number and dropped, a failed chown was ignored, and a call
+// that only meant to change the owner also reset the mode to 0644.
+func (e *Executor) SetFilePermissions(ctx context.Context, path, owner, group string, mode *os.FileMode) error {
 	if path == "" {
 		return fmt.Errorf("path is required")
+	}
+	// Resolve the names before touching the file, so a bad name changes nothing.
+	uid, gid := -1, -1
+	if owner != "" {
+		id, err := lookupID(owner, func(n string) (string, error) {
+			u, err := user.Lookup(n)
+			if err != nil {
+				return "", err
+			}
+			return u.Uid, nil
+		})
+		if err != nil {
+			return fmt.Errorf("unknown owner %q: %w", owner, err)
+		}
+		uid = id
+	}
+	if group != "" {
+		id, err := lookupID(group, func(n string) (string, error) {
+			g, err := user.LookupGroup(n)
+			if err != nil {
+				return "", err
+			}
+			return g.Gid, nil
+		})
+		if err != nil {
+			return fmt.Errorf("unknown group %q: %w", group, err)
+		}
+		gid = id
 	}
 	safe, err := e.resolveAndAuthorize(ctx, path, permission.ModeWrite, "files.chmod")
 	if err != nil {
 		return err
 	}
 
-	if err := os.Chmod(safe, mode); err != nil {
-		return fmt.Errorf("failed to set permissions: %w", err)
-	}
-
-	if owner != "" || group != "" {
-		var uid, gid int = -1, -1
-		if owner != "" {
-			fmt.Sscanf(owner, "%d", &uid)
-		}
-		if group != "" {
-			fmt.Sscanf(group, "%d", &gid)
-		}
-		if uid >= 0 || gid >= 0 {
-			os.Chown(safe, uid, gid) //nolint:errcheck — chown may fail without root; non-fatal
+	if mode != nil {
+		if err := os.Chmod(safe, *mode); err != nil {
+			return fmt.Errorf("failed to set permissions: %w", err)
 		}
 	}
-
+	if uid >= 0 || gid >= 0 {
+		if err := os.Chown(safe, uid, gid); err != nil {
+			return fmt.Errorf("failed to set owner: %w", err)
+		}
+	}
 	return nil
+}
+
+// lookupID accepts a numeric id as is and resolves anything else by name.
+func lookupID(s string, byName func(string) (string, error)) (int, error) {
+	if n, err := strconv.Atoi(s); err == nil {
+		if n < 0 {
+			return 0, fmt.Errorf("negative id")
+		}
+		return n, nil
+	}
+	idStr, err := byName(s)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(idStr)
+	if err != nil {
+		return 0, fmt.Errorf("non-numeric id %q", idStr) // e.g. a Windows SID
+	}
+	return n, nil
 }

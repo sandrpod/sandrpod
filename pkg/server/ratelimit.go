@@ -52,11 +52,11 @@ func (rl *rateLimiter) allow(key string) bool {
 	}
 	b, ok := rl.buckets[key]
 	if !ok {
-		b = &bucket{tokens: rl.rate * 2, last: now}
+		b = &bucket{tokens: rl.burst(), last: now}
 		rl.buckets[key] = b
 	}
 	b.tokens += now.Sub(b.last).Seconds() * rl.rate
-	if max := rl.rate * 2; b.tokens > max {
+	if max := rl.burst(); b.tokens > max {
 		b.tokens = max
 	}
 	b.last = now
@@ -65,4 +65,81 @@ func (rl *rateLimiter) allow(key string) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// burst is the bucket's capacity: two seconds' worth of requests, but never less
+// than one request. A capacity below one (any rate under 0.5/s) could never
+// hold the token a request spends, so every request was refused.
+func (rl *rateLimiter) burst() float64 {
+	if b := rl.rate * 2; b > 1 {
+		return b
+	}
+	return 1
+}
+
+// failLimiter refuses a client address that keeps presenting wrong
+// credentials. It counts failures inside window and, once max is reached,
+// refuses that address for one window. A success does not reset the count:
+// a client sharing the address must not hand a guesser fresh attempts.
+type failLimiter struct {
+	mu     sync.Mutex
+	max    int
+	window time.Duration
+	now    func() time.Time
+	m      map[string]*failEntry
+}
+
+type failEntry struct {
+	n     int
+	first time.Time
+	until time.Time
+}
+
+func newFailLimiter(max int, window time.Duration) *failLimiter {
+	return &failLimiter{max: max, window: window, now: time.Now, m: map[string]*failEntry{}}
+}
+
+// locked reports whether key is currently refused.
+func (f *failLimiter) locked(key string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, ok := f.m[key]
+	if !ok {
+		return false
+	}
+	now := f.now()
+	if !e.until.IsZero() {
+		if now.Before(e.until) {
+			return true
+		}
+		delete(f.m, key)
+		return false
+	}
+	if now.Sub(e.first) > f.window {
+		delete(f.m, key)
+	}
+	return false
+}
+
+// fail records one rejected credential from key.
+func (f *failLimiter) fail(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.now()
+	if len(f.m) > 10000 { // a scan from many addresses must not grow this unbounded
+		for k, e := range f.m {
+			if now.Sub(e.first) > f.window && (e.until.IsZero() || now.After(e.until)) {
+				delete(f.m, k)
+			}
+		}
+	}
+	e, ok := f.m[key]
+	if !ok || now.Sub(e.first) > f.window {
+		e = &failEntry{first: now}
+		f.m[key] = e
+	}
+	e.n++
+	if e.n >= f.max {
+		e.until = now.Add(f.window)
+	}
 }
