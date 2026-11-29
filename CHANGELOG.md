@@ -6,6 +6,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ---
 
+## [0.13.12] - 2026-11-29
+
+### Security
+
+- **A worker credential can no longer claim another tenant's poder id.** The
+  tunnel handshake upserted whatever id the connection named, rewriting the
+  record's workspace and replacing the live tunnel — a tenant that had learned
+  an id (every sandbox record shows its `poder_id`, and on a shared fleet that
+  is the platform's own worker) received the traffic for every sandbox on it.
+  The handshake and heartbeat now share one rule: a new id, or one already in
+  the caller's tenant; a machine-bound credential only its own machine. The
+  refusal happens before the upgrade, leaving the record and tunnel untouched.
+  The in-memory poder store also drops nothing on register any more, so this
+  holds without `-db`.
+- **The E2B surface no longer leaks the control plane or other tenants' ports.**
+  A sandbox hostname that fell through the port proxy (unknown or stopped id)
+  reached `/sandboxes` with an empty identity, which owned everything; a sandbox
+  hostname now never reaches the control plane. Desktop/debugger and private
+  ports require the sandbox's owner, an admin, or that sandbox's envd token.
+  An envd token is confined to its own sandbox's data plane — it is no longer an
+  API key for the owner and cannot create untenanted sandboxes. The port proxy
+  strips platform credentials before forwarding; signed uploads write only the
+  path they were signed for and are capped at 100 MiB; debug mode takes no
+  anonymous request from a non-loopback peer and never trusts a target header.
+- **Stdio MCP servers on `sandrpod-agent` now spawn confined.** They inherit
+  the toolbox's child environment (egress proxy, masked credentials) and go
+  through the OS sandbox like every other process the agent starts; before, they
+  ran with the agent's real environment, outside both, and `mcp.json` is
+  hot-reloaded. A permanent spawn grant is keyed by a digest of what runs
+  (command, args, env values, URL) instead of the server name, so a rewritten
+  entry prompts again. `-mcp-sandbox=false` restores the old behaviour.
+  `mcp-gateway` listens on loopback without a token, writes its config 0600,
+  refuses to overwrite a running gateway's port, and quotes repo keys for `sh`.
+
+### Fixed
+
+- **A rate limit below 0.5 req/s never served a request** (the bucket held
+  `rate*2` tokens). The burst is now at least one.
+- **`-auth-fail-limit N`** (env `SANDRPOD_AUTH_FAIL_LIMIT`, off by default)
+  refuses an address for 10 minutes after N wrong credentials in 10 minutes,
+  without checking the credential — so guessing stops. Built-in token scheme
+  only; keyed on the connection address, so it is documented as unsuitable
+  behind a shared reverse proxy. The gateway applies it on the E2B surface too.
+- **`files/permissions` reported success for what it had not done**: an owner
+  given by name was parsed as a number and dropped, a failed `chown` was
+  ignored, and a call without `mode` reset the file to 0644. Names now resolve
+  via `os/user`, failures are returned before anything changes, and no mode
+  leaves the mode alone.
+- `PollJobs` no longer ignores `rows.Scan` / `rows.Err`.
+
 ## [0.13.11] - 2026-11-26
 
 ### Fixed

@@ -5,6 +5,18 @@ description: 每个版本改了什么，其中哪些改动会破坏东西。
 
 # 发布说明
 
+## 0.13.12
+
+四处租户边界上的安全修复。使用共享节点池、E2B 兼容面，或在 `sandrpod-agent` 上
+跑 MCP 服务的部署建议升级。
+
+| 领域 | 改了什么 |
+|---|---|
+| Worker 身份 | worker 凭据只能使用新 id 或本租户已有的 poder id；绑定到某台机器的 key 只能连那台机器。此前握手会接受任意 id，改写记录的 workspace 并接管它的隧道 |
+| E2B 兼容面 | 沙箱主机名不再落到控制面；桌面/调试端口与私有端口需要沙箱 owner（或管理员、或该沙箱的 envd token）；envd token 被限制在自己的沙箱数据面，不再等同 API key；端口代理转发前剥离平台凭据；签名上传只能写签名指定的路径，上限 100 MiB |
+| MCP（agent） | stdio MCP 服务改用 toolbox 的子进程环境并在 OS 沙箱内启动，与 agent 的其他进程一致；spawn 授权按"实际运行内容"的摘要而不是服务名记录（`-mcp-sandbox=false` 可恢复旧行为） |
+| 限流与文件 | 低于 0.5 req/s 的限流重新可用；新增可选的 `-auth-fail-limit N`，同一地址多次凭据错误后临时拒绝；`files/permissions` 能解析用户名、如实报告 chown 失败、未指定 mode 时不再改动权限 |
+
 ## 0.13.11
 
 修复嵌套目录写文件与快照 fork 拷贝 `/workspace` 卷的问题。

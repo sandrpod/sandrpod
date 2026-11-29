@@ -3,7 +3,40 @@
 The running, per-commit list is [CHANGELOG.md](../CHANGELOG.md); the public
 narrative version is [docs.sandrpod.com/release-notes](https://docs.sandrpod.com/release-notes).
 
-## 0.13.11 (current)
+## 0.13.12 (current)
+
+Four security fixes along the tenant boundary, each with the test that pins it.
+
+**A worker credential could claim any poder id it learned.** The handshake
+upserted whatever id the connection named — rewriting the record's workspace and
+replacing the live tunnel — so a tenant that read a `poder_id` off any sandbox
+record received the traffic for every sandbox on that machine, including the
+platform's shared worker. A worker may now take a new id or one already in its
+own tenant; a machine-bound credential only its own machine.
+
+**The E2B surface leaked the control plane and other tenants' ports.** A sandbox
+hostname that fell through the port proxy arrived at `/sandboxes` with an empty
+identity, which owned everything. A sandbox host now never reaches the control
+plane; desktop/debugger and private ports require the sandbox's owner (or an
+admin, or that sandbox's envd token); an envd token is confined to its own
+sandbox and is no longer an API key; the port proxy strips platform credentials
+before forwarding; signed uploads write only their signed path and are capped at
+100 MiB.
+
+**Stdio MCP servers on the agent now spawn confined.** They inherit the
+toolbox's child environment (egress proxy, masked credentials) and run inside the
+OS sandbox; before, they ran with the agent's real environment, outside both,
+while `mcp.json` is hot-reloaded. A permanent spawn grant is keyed by a digest of
+what runs, so a rewritten entry prompts again (`-mcp-sandbox=false` restores the
+old behaviour).
+
+**Smaller repairs:** a rate limit below 0.5 req/s could never serve a request; a
+new opt-in `-auth-fail-limit N` refuses an address after repeated wrong
+credentials; `files/permissions` now resolves owner names, reports a failed
+`chown`, and leaves the mode alone when none is given; `PollJobs` no longer
+ignores scan errors.
+
+## 0.13.11
 
 Two fixes from live MCP end-to-end testing: upload parent directories and
 snapshot workspace cloning.

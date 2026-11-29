@@ -5,6 +5,18 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.12
+
+Four security fixes on the tenant boundary. If you run a shared fleet, the E2B
+surface, or `sandrpod-agent` with MCP servers, upgrade.
+
+| Area | What changed |
+|---|---|
+| Worker identity | A worker credential may only connect as a new poder id or one already in its own tenant; a machine-bound key only its own machine. The handshake used to accept any id it was given, rewriting the record's workspace and taking over its tunnel |
+| E2B surface | A sandbox hostname never falls through to the control plane; desktop/debugger and private ports require the sandbox's owner (or admin, or that sandbox's envd token); an envd token is confined to its own sandbox and is not an API key; the port proxy strips platform credentials; signed uploads write only their signed path, capped at 100 MiB |
+| MCP (agent) | Stdio MCP servers spawn with the toolbox's child environment and inside the OS sandbox, like every other agent process; a spawn grant is keyed by a digest of what runs, not the server name (`-mcp-sandbox=false` restores the old behaviour) |
+| Limits & files | A rate limit below 0.5 req/s can serve again; opt-in `-auth-fail-limit N` refuses an address after repeated wrong credentials; `files/permissions` resolves owner names, reports a failed chown, and leaves the mode alone when none is given |
+
 ## 0.13.11
 
 Fixes for nested file writes and snapshot `/workspace` cloning.
