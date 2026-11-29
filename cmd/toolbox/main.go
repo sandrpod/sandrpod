@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/sandrpod/sandrpod/pkg/mcpbridge"
 	"github.com/sandrpod/sandrpod/pkg/toolbox"
 )
@@ -163,7 +164,17 @@ func installMCPBridge(ctx context.Context, server *toolbox.Server) *mcpbridge.Ch
 		}
 	}
 
-	var handler http.Handler = mcpbridge.NewHTTPHandler(mgr)
+	// exec/read_file/write_file/edit_file run through this toolbox's own
+	// executor and path checks — the same code as /process and /files. /mcp
+	// is not behind the toolbox -token, so with -token set and no -mcp-token
+	// the tools would be an unauthenticated way around it: withhold them.
+	var sandboxTools []mcpserver.ServerTool
+	if *token != "" && *mcpToken == "" {
+		log.Printf("MCP bridge: exec/read_file/write_file/edit_file withheld — -token is set but -mcp-token is not, and /mcp would let them skip the toolbox token")
+	} else {
+		sandboxTools = mcpbridge.SandboxTools(server.SandboxOps())
+	}
+	var handler http.Handler = mcpbridge.NewHTTPHandler(mgr, sandboxTools...)
 	if *mcpToken != "" {
 		handler = mcpbridge.TokenMiddleware(*mcpToken, *mcpGuardManifest, handler)
 		log.Printf("MCP bridge: shared-secret auth enabled (token length=%d, guard_manifest=%v)", len(*mcpToken), *mcpGuardManifest)

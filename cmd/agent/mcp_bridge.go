@@ -76,7 +76,12 @@ func shutdownMCPBridge(drainTimeout time.Duration) {
 //
 // Returns nil only when --mcp-enabled is explicitly false (operator
 // opted out).
-func installMCPBridge(ctx context.Context) http.Handler {
+//
+// ops backs the built-in exec/read_file/write_file/edit_file tools on the
+// public /mcp endpoint; it is the agent's toolbox, so those tools pass the same
+// permission gate, OS sandbox and audit as the toolbox API. nil (--mcp-only,
+// which has no toolbox) serves no such tools.
+func installMCPBridge(ctx context.Context, ops mcpbridge.SandboxOps) http.Handler {
 	if !*mcpEnabled {
 		return nil
 	}
@@ -125,7 +130,7 @@ func installMCPBridge(ctx context.Context) http.Handler {
 	// fall through unchanged (backward compatible). When set, every
 	// /mcp request must carry the matching Bearer; admin endpoints stay
 	// on the unix socket and use file-permission auth instead.
-	publicHandler := mcpbridge.NewHTTPHandler(mgr)
+	publicHandler := mcpbridge.NewHTTPHandler(mgr, mcpbridge.SandboxTools(ops)...)
 	if *mcpToken != "" {
 		publicHandler = mcpbridge.TokenMiddleware(*mcpToken, *mcpGuardManifest, publicHandler)
 		log.Printf("MCP bridge: shared-secret auth enabled (token length=%d, guard_manifest=%v)", len(*mcpToken), *mcpGuardManifest)
@@ -213,7 +218,7 @@ func runMCPOnly() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	handler := installMCPBridge(ctx)
+	handler := installMCPBridge(ctx, nil)
 	if handler == nil {
 		log.Fatalf("--mcp-only: bridge could not start (check -mcp-config and earlier logs)")
 	}

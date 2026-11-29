@@ -199,6 +199,36 @@ machine) the OAuth flow cannot complete — use a static-token server there
 instead (e.g. for Notion, the older `@notionhq/notion-mcp-server` with
 `NOTION_TOKEN`).
 
+## Built-in tools
+
+Besides the children's tools, the `/mcp` endpoint of a sandbox (the toolbox in
+a container, or `sandrpod-agent`) serves the sandbox's own tools, so an agent
+holding only this sandbox's MCP URL can work in it:
+
+| Tool | Arguments | Does |
+|---|---|---|
+| `exec` | `command`, `timeout` (s, default 60, max 600) | Runs the command in bash (PowerShell on Windows) from the work dir; returns exit code, stdout, stderr (each keeps its last 64 KiB). A non-zero exit is a result, not a tool error |
+| `read_file` | `path`, `offset`, `limit` (lines, 1-based) | Reads text, up to 256 KiB of output from the first 8 MiB; a binary file comes back as base64 (first 1 MiB) |
+| `write_file` | `path`, `content` | Replaces the contents, creating parent directories (16 MiB max) |
+| `edit_file` | `path`, `old_string`, `new_string`, `replace_all` | Exact replacement; `old_string` must match once unless `replace_all` |
+| `desktop_screenshot`, `desktop_click`, `desktop_type`, `desktop_key`, `desktop_scroll` | | Drive the X desktop; a headless sandbox answers with an error |
+
+A relative path is taken from the work directory. The bridge does none of this
+itself: the four sandbox tools call the toolbox's own executor and path checks,
+the code behind `/process` and `/files`, so on an employee PC they pass the
+permission gate, the command deny-list, the OS sandbox and the egress proxy env,
+and are audited, exactly like an API call.
+
+Where they are not served:
+
+- `cmd/mcp-gateway` (the E2B aggregator stand-in) and `sandrpod-agent
+  --mcp-only` (no toolbox) serve only the children and the desktop tools; so
+  does the agent's local unix socket.
+- A toolbox started with `-token` but no `-mcp-token` withholds them and logs
+  why: `/mcp` is not behind the toolbox token, so they would be a way around it.
+
+Built-in names carry no `alias__` prefix and so never collide with a child's.
+
 ## How tool names get prefixed
 
 Each child's tools are exposed as `<alias>__<original_name>`. So GitHub's

@@ -339,7 +339,7 @@ func main() {
 	// (configured in mcp.json) and exposes them as a single Streamable-HTTP
 	// MCP endpoint mounted at /mcp on the agent mux. Off-by-config when no
 	// mcp.json is present so users who don't use MCP pay nothing.
-	bridgeHandler := installMCPBridge(ctx)
+	bridgeHandler := installMCPBridge(ctx, tb.SandboxOps())
 
 	agentHandler := newAgentMux(tbHandler, *name, bridgeHandler)
 

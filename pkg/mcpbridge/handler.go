@@ -21,11 +21,16 @@ import (
 //
 //	mux.Handle("/mcp", bridgeHandler)
 //	mux.Handle("/mcp/", bridgeHandler)
-func NewHTTPHandler(mgr *ChildManager) http.Handler {
+//
+// extra are further built-in tools served beside the desktop ones — the toolbox
+// and the agent pass SandboxTools (exec, read_file, write_file, edit_file);
+// cmd/mcp-gateway, a stand-in for E2B's aggregator, passes none.
+func NewHTTPHandler(mgr *ChildManager, extra ...server.ServerTool) http.Handler {
 	// The desktop tools are always advertised: an agent must be able to ask
 	// whether a screen exists, and a headless sandbox answers with a useful
 	// error rather than an empty tool list.
-	agg := NewAggregatorServer(mgr, DesktopTools()...)
+	natives := append(append([]server.ServerTool{}, extra...), DesktopTools()...)
+	agg := NewAggregatorServer(mgr, natives...)
 	streamable := server.NewStreamableHTTPServer(agg)
 
 	mux := http.NewServeMux()
