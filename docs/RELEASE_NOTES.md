@@ -3,7 +3,28 @@
 The running, per-commit list is [CHANGELOG.md](../CHANGELOG.md); the public
 narrative version is [docs.sandrpod.com/release-notes](https://docs.sandrpod.com/release-notes).
 
-## 0.13.12 (current)
+## 0.13.13 (current)
+
+The sandbox's own MCP endpoint now carries the work tools.
+
+An agent given only a sandbox's MCP URL could see the desktop and click in it,
+but had no way to run a command or touch a file — it needed a second API. The
+sandbox `/mcp` now serves `exec`, `read_file`, `write_file` and `edit_file`
+beside the desktop tools.
+
+They are not a new execution path. Every call goes to `SandboxOps`, which the
+toolbox implements with the same executor and path authorization behind
+`/process` and `/files`: on an employee PC the permission gate, command
+deny-list, OS sandbox, egress environment and audit trail all apply, and in a
+container it is the same code the HTTP API runs. The bridge itself never spawns
+a process or opens a file.
+
+Two deliberate limits: `mcp-gateway` (E2B's aggregator stand-in), `--mcp-only`
+and the agent's local admin socket do not serve these tools, and a toolbox
+started with `-token` but no `-mcp-token` withholds them — `/mcp` is not behind
+the toolbox token, so serving them there would be a way around it.
+
+## 0.13.12
 
 Four security fixes along the tenant boundary, each with the test that pins it.
 

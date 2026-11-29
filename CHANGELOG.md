@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ---
 
+## [0.13.13] - 2026-11-29
+
+### Added
+
+- **`exec`, `read_file`, `write_file` and `edit_file` on the sandbox's `/mcp`.**
+  An agent holding only a sandbox's MCP URL could see and click the desktop but
+  not run a command or touch a file. The sandbox `/mcp` now serves those four
+  built-in tools beside the desktop ones. The bridge does none of the work: they
+  call `SandboxOps`, implemented by the toolbox with the same executor and
+  `resolveAndAuthorize` that `/process` and `/files` use — so on an employee PC
+  they pass the permission gate, the command deny-list, the OS sandbox, the
+  egress environment and the audit trail, and in a container they are the same
+  code path as the HTTP API.
+
+  Served by the toolbox and `sandrpod-agent` only — not by `mcp-gateway`,
+  `--mcp-only` or the agent's local admin socket. A toolbox started with
+  `-token` but no `-mcp-token` withholds them, because `/mcp` is not behind the
+  toolbox token and they would be a way around it.
+
 ## [0.13.12] - 2026-11-29
 
 ### Security

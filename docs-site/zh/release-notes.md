@@ -5,6 +5,16 @@ description: 每个版本改了什么，其中哪些改动会破坏东西。
 
 # 发布说明
 
+## 0.13.13
+
+沙箱自带的 MCP 端点现在也带工作类工具。
+
+| 领域 | 改了什么 |
+|---|---|
+| `/mcp` 新增工具 | `exec`、`read_file`、`write_file`、`edit_file`，与桌面工具并列——只拿到沙箱 MCP 地址的 agent 现在可以直接在沙箱里干活 |
+| 同一条执行路径 | 每个调用都走 `SandboxOps`，即 toolbox 自己的 executor 和路径鉴权：员工机上的权限门禁、命令黑名单、OS 沙箱、出网环境和审计全部生效 |
+| 哪里不提供 | `mcp-gateway`、`--mcp-only` 和 agent 本地管理 socket 不提供；toolbox 设了 `-token` 却没有 `-mcp-token` 时也会隐藏（否则可绕过 toolbox 令牌） |
+
 ## 0.13.12
 
 四处租户边界上的安全修复。使用共享节点池、E2B 兼容面，或在 `sandrpod-agent` 上

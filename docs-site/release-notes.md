@@ -5,6 +5,16 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.13
+
+The sandbox's MCP endpoint now carries the work tools.
+
+| Area | What changed |
+|---|---|
+| Tools on `/mcp` | `exec`, `read_file`, `write_file` and `edit_file`, beside the desktop tools — an agent holding only a sandbox's MCP URL can now work in it |
+| Same code path | Every call goes through `SandboxOps`, the toolbox's own executor and path authorization: permission gate, command deny-list, OS sandbox, egress env and audit all apply on an employee PC |
+| Not everywhere | `mcp-gateway`, `--mcp-only` and the agent's local admin socket do not serve them; a toolbox with `-token` but no `-mcp-token` withholds them |
+
 ## 0.13.12
 
 Four security fixes on the tenant boundary. If you run a shared fleet, the E2B
