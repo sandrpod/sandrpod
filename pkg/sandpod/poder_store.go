@@ -146,7 +146,12 @@ func (s *PoderStore) Register(req *RegisterPoderRequest) (*PoderInfo, error) {
 		existing.Region = req.Region
 		existing.VMID = req.VMID
 		existing.Resources = req.Resources
-		existing.Capabilities = req.Capabilities
+		existing.Capabilities = append([]string(nil), req.Capabilities...)
+		// Same rule as the SQL store: a reconnect without a tenant never clears
+		// the one the record has.
+		if req.Workspace != "" {
+			existing.Workspace = req.Workspace
+		}
 		existing.LastHeartbeat = time.Now()
 		existing.State = PoderStateOnline
 		return existing, nil
@@ -161,6 +166,11 @@ func (s *PoderStore) Register(req *RegisterPoderRequest) (*PoderInfo, error) {
 		VMID:         req.VMID,
 		State:        PoderStateOnline,
 		Resources:    req.Resources,
+		// Both were dropped here, so on the in-memory store (the default
+		// without -db) a new worker had no tenant — placement was not scoped —
+		// and no capabilities until it reconnected.
+		Capabilities: append([]string(nil), req.Capabilities...),
+		Workspace:    req.Workspace,
 		Usage: PoderUsage{
 			Containers:  0,
 			CPUUsage:    0,

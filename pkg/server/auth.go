@@ -220,6 +220,10 @@ type Identity struct {
 	// It is a placement hint, not an authorization decision: authorization is
 	// still Role + the ownership check on each sandbox.
 	Tenant string
+	// PoderID, when set on a worker identity, is the one machine the
+	// credential belongs to. The tunnel handshake and the heartbeat refuse any
+	// other poder id, so a leaked machine credential cannot pose as another node.
+	PoderID string
 }
 
 func (id Identity) IsAdmin() bool { return id.Role == RoleAdmin }
@@ -458,4 +462,37 @@ func resolveSandboxRefOpt(ss sandboxLookup, id Identity, ref string, allowTenant
 		}
 	}
 	return nil, false
+}
+
+// errPoderBound and errPoderTaken are the two reasons a worker may not act as a
+// poder id. Both are answered as 403 with no detail about the other party.
+var (
+	errPoderBound = errors.New("this credential belongs to a different poder")
+	errPoderTaken = errors.New("this poder id belongs to another workspace")
+)
+
+// workerMayClaimPoder decides whether a worker identity may connect or
+// heartbeat as poderID, given the record already stored under that id.
+//
+// Without it the tunnel handshake let any worker credential claim any id: the
+// store's upsert rewrote the record's workspace to the newcomer's and the
+// tunnel store replaced the live tunnel, so a tenant who had learned an id —
+// every sandbox record shows its poder_id, and on the shared fleet that is the
+// platform's own worker — received the traffic for every sandbox on it.
+//
+// The rule is strict: a worker may only claim an id that is new, or already
+// recorded for its own tenant. A shared (no-workspace) record is the
+// operator's; only an admin credential, which never reaches this check, may
+// take it over.
+func workerMayClaimPoder(id Identity, poderID string, existing *podpkg.PoderInfo, exists bool) error {
+	if !id.IsWorker() {
+		return nil
+	}
+	if id.PoderID != "" && id.PoderID != poderID {
+		return errPoderBound
+	}
+	if exists && existing.Workspace != id.Tenant {
+		return errPoderTaken
+	}
+	return nil
 }

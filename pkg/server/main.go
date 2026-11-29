@@ -620,6 +620,12 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 		// agreement check, any holder of ANY workspace's join token could claim
 		// another workspace on the handshake and take placement there.
 		ident := IdentityFrom(r)
+		existing, exists := poderStore.Get(poderID)
+		if err := workerMayClaimPoder(ident, poderID, existing, exists); err != nil {
+			log.Printf("Poder %s rejected: %v (credential tenant %q)", poderID, err, ident.Tenant)
+			http.Error(w, "Forbidden: this credential may not connect as that poder", http.StatusForbidden)
+			return
+		}
 		claimed := strings.TrimSpace(r.Header.Get("X-Poder-Workspace"))
 		if ident.IsWorker() && ident.Tenant != "" && claimed != "" && claimed != ident.Tenant {
 			log.Printf("Poder %s rejected: workspace header %q does not match its credential (%q)",
@@ -879,8 +885,8 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 		if ident := IdentityFrom(r); !ident.IsAdmin() {
 			allowed := false
 			if r.Method == http.MethodPost && strings.HasSuffix(path, "/heartbeat") && ident.IsWorker() {
-				if p, ok := poderStore.Get(strings.TrimSuffix(path, "/heartbeat")); ok &&
-					(p.Workspace == "" || p.Workspace == ident.Tenant) {
+				id := strings.TrimSuffix(path, "/heartbeat")
+				if p, ok := poderStore.Get(id); ok && workerMayClaimPoder(ident, id, p, ok) == nil {
 					allowed = true
 				}
 			}
