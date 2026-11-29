@@ -70,6 +70,12 @@ func SandboxName() string {
 	return sandboxWrapper.Name()
 }
 
+// WrapCommand rewrites cmd to run inside the installed OS sandbox, if any. It
+// is the same wrap every toolbox spawn site applies, exported for processes the
+// agent starts outside the toolbox — the MCP bridge's stdio servers — which
+// would otherwise run with none of the sandbox's limits.
+func WrapCommand(cmd *exec.Cmd) error { return wrapSandbox(cmd) }
+
 // wrapSandbox rewrites cmd to run inside the installed sandbox, if any.
 // Called at every spawn site immediately before Start.
 func wrapSandbox(cmd *exec.Cmd) error {

@@ -67,7 +67,8 @@ func e2bEntryToServer(name string, e map[string]any) (mcpbridge.ServerConfig, bo
 	var shell string
 	if isRepoKey(name) {
 		url, dir := repoURLAndDir(name)
-		shell = fmt.Sprintf("[ -d %s ] || git clone --depth 1 %s %s; cd %s", dir, url, dir, dir)
+		q, qu := shellQuote(dir), shellQuote(url)
+		shell = fmt.Sprintf("[ -d %s ] || git clone --depth 1 %s %s; cd %s", q, qu, q, q)
 		if install != "" {
 			shell += " && " + install
 		}
@@ -93,6 +94,12 @@ func isRepoKey(name string) bool {
 func repoURLAndDir(name string) (url, dir string) {
 	slug := strings.TrimPrefix(name, "github/")
 	return "https://github.com/" + slug, "/tmp/mcp-" + sanitizeName(slug)
+}
+
+// shellQuote single-quotes s for sh: a repo key is caller text, and spliced in
+// bare a name with a ';' or '$(' in it ran as part of the command.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func sanitizeName(name string) string {

@@ -470,14 +470,45 @@ no cache applies, in both scopes):
 ```json
 {
   "version": 1,
-  "servers": { "browser": true },
+  "servers": { "browser": true, "browser#3f9c1a0d2b7e4c51": true },
   "tools": { "browser:*": true, "gh:list_issues": true }
 }
 ```
 
+A spawn grant is recorded under `"<server>#<digest>"`, where the digest
+covers exactly what runs — command, arguments, env values, URL and headers.
+The bare `"<server>"` entry only covers restarting the server that is
+already running. The bridge hot-reloads `mcp.json`, so a grant keyed by
+name alone would let a rewritten entry run a different command with no
+prompt; now any change to what an entry runs prompts again. Name-only spawn
+grants written by older versions prompt once more.
+
 `--permission-mode=off` skips all prompts (everything allowed). Use this
 only when the network boundary is your security model (e.g. local LAN
 deployments).
+
+### Child process confinement
+
+On `sandrpod-agent`, stdio MCP servers are spawned like every other process
+the agent starts (`-mcp-sandbox`, env `SANDRPOD_MCP_SANDBOX`, default
+`true`):
+
+- their environment is the toolbox's child environment — the egress proxy
+  variables, and the masked credential sentinels instead of the real values
+  — with the entry's own `env` applied on top;
+- with `-os-sandbox` on, they run inside the same bubblewrap / Seatbelt
+  policy (read-only root, writable `work_dir` and temp dirs, hardlocks
+  masked), so with egress enforcing they reach the network only through
+  the proxy.
+
+A server that cannot run confined (one that writes to a cache under
+`$HOME`, say `npx` filling `~/.npm`) can be pointed at a writable cache
+directory through its `env`, or the agent can be started with
+`-mcp-sandbox=false`. That restores the old behaviour: MCP servers run with
+the agent's full environment, outside the OS sandbox and the egress policy,
+and anything that can write `mcp.json` can start a process outside them.
+The toolbox image and `mcp-gateway` are unaffected: the container is their
+boundary.
 
 ## Audit
 

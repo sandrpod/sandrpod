@@ -37,7 +37,8 @@ func TokenMiddleware(token string, guardManifest bool, next http.Handler) http.H
 	}
 	want := []byte(token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !guardManifest && r.URL.Path == "/mcp/manifest" {
+		// The admin view carries pending OAuth links, so it is not exempt.
+		if !guardManifest && r.URL.Path == "/mcp/manifest" && r.URL.Query().Get("admin") != "1" {
 			next.ServeHTTP(w, r)
 			return
 		}

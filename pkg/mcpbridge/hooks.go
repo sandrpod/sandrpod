@@ -38,6 +38,11 @@ type PermissionEvent struct {
 	Args    []string
 	// EnvKeys lists the names (not values) of env vars that will be set.
 	EnvKeys []string
+	// SpawnDigest, for mcp.spawn, identifies exactly what would run: command,
+	// arguments, env values, URL and headers, hashed. A gate that remembers an
+	// allow keys it off this, not the server name — the config is hot-reloaded,
+	// and a rewritten entry must not inherit the old entry's consent.
+	SpawnDigest string
 }
 
 // PermissionGate decides whether an event is allowed. Implementations should

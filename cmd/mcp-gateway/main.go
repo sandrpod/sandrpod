@@ -69,6 +69,25 @@ func main() {
 		log.Fatalf("mcp-gateway: invalid --config: %v", err)
 	}
 
+	// Without a token the gateway answers anyone, and :50005 is a public port
+	// on the sandbox's hostname: keep it on loopback, where only the sandbox
+	// itself can reach it.
+	addr := fmt.Sprintf(":%d", *port)
+	if token == "" {
+		addr = fmt.Sprintf("127.0.0.1:%d", *port)
+	}
+
+	// A second run while a gateway is already serving would rewrite the token
+	// file, fail to bind, and leave the running server checking the old token
+	// against clients that now read the new one. Refuse before touching either.
+	if !*daemonChild {
+		ln, lerr := net.Listen("tcp", addr)
+		if lerr != nil {
+			log.Fatalf("mcp-gateway: %s is in use — a gateway is probably already running; leaving its token and config alone: %v", addr, lerr)
+		}
+		_ = ln.Close()
+	}
+
 	// The manager reads a config file (and hot-reloads it), so persist the
 	// translated config to this gateway's dedicated path.
 	if err := writeConfig(cfgPath, cfg); err != nil {
@@ -77,7 +96,7 @@ func main() {
 
 	// Persist the token where the E2B SDK's getMcpToken() reads it.
 	if token != "" {
-		if err := os.MkdirAll(filepath.Dir(tokenPath), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
 			log.Printf("mcp-gateway: warning: cannot create %s: %v", filepath.Dir(tokenPath), err)
 		} else if err := os.WriteFile(tokenPath, []byte(token), 0o600); err != nil {
 			log.Printf("mcp-gateway: warning: cannot write %s: %v", tokenPath, err)
@@ -112,10 +131,10 @@ func main() {
 	if token != "" {
 		handler = bearerMiddleware(token, handler)
 	} else {
-		log.Printf("mcp-gateway: WARNING — no GATEWAY_ACCESS_TOKEN; /mcp is unauthenticated")
+		log.Printf("mcp-gateway: WARNING — no GATEWAY_ACCESS_TOKEN; /mcp is unauthenticated, so it listens on loopback only")
 	}
 
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", *port), Handler: handler}
+	srv := &http.Server{Addr: addr, Handler: handler}
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		log.Fatalf("mcp-gateway: listen %s: %v", srv.Addr, err)
@@ -131,7 +150,7 @@ func main() {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	log.Printf("mcp-gateway: MCP Streamable-HTTP on :%d/mcp (auth=%v, servers=%d)", *port, token != "", len(mgr.Snapshot()))
+	log.Printf("mcp-gateway: MCP Streamable-HTTP on %s/mcp (auth=%v, servers=%d)", addr, token != "", len(mgr.Snapshot()))
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("mcp-gateway: serve: %v", err)
 	}
@@ -148,10 +167,11 @@ func daemonize(stateDir string) error {
 	readyPath := filepath.Join(stateDir, ".ready")
 	_ = os.Remove(readyPath)
 	logPath := filepath.Join(stateDir, "gateway.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	// 0600: a child server's stderr can echo the credentials it was given.
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		logPath = "/tmp/mcp-gateway.log"
-		logFile, err = os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		logFile, err = os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return fmt.Errorf("open log %s: %w", logPath, err)
 		}
@@ -200,13 +220,19 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+// writeConfig persists the translated config. 0600: it carries the servers'
+// credentials (a catalog entry's API key becomes an env var here), and the
+// gateway runs as root while the sandbox's own code does not.
 func writeConfig(path string, cfg *mcpbridge.Config) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o644)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600) // WriteFile keeps an existing file's mode
 }

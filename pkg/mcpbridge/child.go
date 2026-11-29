@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"sort"
 	"strings"
@@ -110,6 +111,56 @@ var newRealChildTransport = func(cfg ServerConfig) (childTransport, error) {
 	return &realChildTransport{c: cli}, nil
 }
 
+// newConfinedStdioTransport spawns a stdio child through the host's hooks: its
+// environment is built from childEnv (not this process's), and wrap rewrites
+// the command — into the OS sandbox — before it starts. The entry's own env is
+// applied last, so a server still gets what its mcp.json entry gives it.
+func newConfinedStdioTransport(cfg ServerConfig, childEnv func() []string, wrap func(*exec.Cmd) error) (childTransport, error) {
+	extra := make([]string, 0, len(cfg.Env))
+	for k, v := range cfg.Env {
+		extra = append(extra, k+"="+v)
+	}
+	sort.Strings(extra)
+	spawn := func(ctx context.Context, command string, _ []string, args []string) (*exec.Cmd, error) {
+		cmd := exec.CommandContext(ctx, command, args...)
+		base := os.Environ()
+		if childEnv != nil {
+			base = childEnv()
+		}
+		cmd.Env = overlayEnv(base, extra)
+		if wrap != nil {
+			if err := wrap(cmd); err != nil {
+				return nil, err
+			}
+		}
+		return cmd, nil
+	}
+	cli, err := client.NewStdioMCPClientWithOptions(cfg.Command, nil, cfg.Args, transport.WithCommandFunc(spawn))
+	if err != nil {
+		return nil, fmt.Errorf("spawn stdio child: %w", err)
+	}
+	return &realChildTransport{c: cli}, nil
+}
+
+// overlayEnv applies extra (KEY=VALUE) on top of base, replacing a key rather
+// than appending a duplicate that getenv(3) would never return.
+func overlayEnv(base, extra []string) []string {
+	keys := make(map[string]bool, len(extra))
+	for _, kv := range extra {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			keys[k] = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		if k, _, _ := strings.Cut(kv, "="); keys[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, extra...)
+}
+
 // newHTTPChildTransport connects to a remote MCP server over Streamable-HTTP
 // (default) or SSE. Header values support ${ENV} / $ENV expansion so secrets
 // can be referenced from the environment rather than stored in mcp.json.
@@ -166,6 +217,11 @@ type Child struct {
 	// oauth is the bridge's OAuth machinery, set by the manager when enabled.
 	// Nil means OAuth is unavailable (entries with auth=oauth fail clearly).
 	oauth oauthRuntime
+
+	// childEnv / wrapCommand are the manager's spawn hooks (ManagerOptions).
+	// Both nil means a stdio child is spawned the plain way.
+	childEnv    func() []string
+	wrapCommand func(cmd *exec.Cmd) error
 
 	mu           sync.RWMutex
 	transport    childTransport
@@ -472,6 +528,12 @@ func (c *Child) WaitDrain(ctx context.Context) bool {
 // break ordinary no-auth remote servers.
 func (c *Child) newTransport() (childTransport, error) {
 	if !c.Cfg.WantsOAuth() {
+		if !c.Cfg.IsHTTP() && (c.childEnv != nil || c.wrapCommand != nil) {
+			if err := c.Cfg.Validate(); err != nil {
+				return nil, err
+			}
+			return newConfinedStdioTransport(c.Cfg, c.childEnv, c.wrapCommand)
+		}
 		return newRealChildTransport(c.Cfg)
 	}
 	if err := c.Cfg.Validate(); err != nil {

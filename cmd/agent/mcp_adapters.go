@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -245,8 +247,43 @@ func (a *mcpPermissionAdapter) grantedLocked(evt mcpbridge.PermissionEvent) bool
 		return a.grants.Tools[key] || a.grants.Tools[wild] ||
 			a.sessionTools[key] || a.sessionTools[wild]
 	}
-	// mcp.spawn / mcp.restart share the server-level grant.
-	return a.grants.Servers[evt.Server] || a.sessionServers[evt.Server]
+	// A spawn grant covers the command it was given for, not the name: the
+	// bridge hot-reloads mcp.json, so a name-keyed grant let a rewritten entry
+	// run a different command with no prompt. A restart re-runs what already
+	// passed this check, so the server-level grant covers it.
+	key := evt.Server
+	if evt.Source == "mcp.spawn" {
+		key = spawnGrantKey(evt)
+	}
+	return a.grants.Servers[key] || a.sessionServers[key]
+}
+
+// spawnGrantKey names a spawn grant by server and a digest of exactly what it
+// runs (the bridge's SpawnDigest: command, arguments, env values, URL).
+func spawnGrantKey(evt mcpbridge.PermissionEvent) string {
+	digest := evt.SpawnDigest
+	if digest == "" {
+		h := sha256.New()
+		h.Write([]byte(evt.Command))
+		for _, a := range evt.Args {
+			h.Write([]byte{0})
+			h.Write([]byte(a))
+		}
+		h.Write([]byte{1})
+		h.Write([]byte(strings.Join(evt.EnvKeys, ",")))
+		digest = hex.EncodeToString(h.Sum(nil))[:16]
+	}
+	return evt.Server + "#" + digest
+}
+
+// recordServerGrant marks a spawn/restart allow in m: under the command
+// digest (what a later spawn must match) and under the name (what a restart of
+// that running server looks up).
+func recordServerGrant(m map[string]bool, evt mcpbridge.PermissionEvent) {
+	m[evt.Server] = true
+	if evt.Source == "mcp.spawn" {
+		m[spawnGrantKey(evt)] = true
+	}
 }
 
 // callGrantKey is the key a dialog allow is recorded under for mcp.call
@@ -331,7 +368,7 @@ func (a *mcpPermissionAdapter) Check(ctx context.Context, evt mcpbridge.Permissi
 			if evt.Source == "mcp.call" {
 				a.sessionTools[a.callGrantKey(evt)] = true
 			} else {
-				a.sessionServers[evt.Server] = true
+				recordServerGrant(a.sessionServers, evt)
 			}
 			a.mu.Unlock()
 		}
@@ -354,7 +391,7 @@ func (a *mcpPermissionAdapter) Check(ctx context.Context, evt mcpbridge.Permissi
 		if evt.Source == "mcp.call" {
 			a.grants.Tools[a.callGrantKey(evt)] = true
 		} else {
-			a.grants.Servers[evt.Server] = true
+			recordServerGrant(a.grants.Servers, evt)
 		}
 		if err := a.flushLocked(); err != nil {
 			log.Printf("MCP bridge: persist grant failed (%v) — grant holds for this run only", err)

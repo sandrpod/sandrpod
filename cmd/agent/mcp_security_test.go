@@ -433,3 +433,28 @@ func TestParseGrantScope(t *testing.T) {
 		}
 	}
 }
+
+// A permanent spawn grant covers the command it was given for. The bridge
+// hot-reloads mcp.json, and the grant used to be keyed by the server name, so
+// a rewritten entry ran a different command without a prompt.
+func TestPermissionAdapter_SpawnGrantBoundToCommand(t *testing.T) {
+	store := filepath.Join(t.TempDir(), "grants.json")
+	n := &scriptedNotifier{responses: []permission.PromptResponse{permission.PromptAllowPermanent, permission.PromptDeny}}
+	a := newMCPPermissionAdapter(n, store, grantScopeTool)
+	orig := mcpbridge.PermissionEvent{Source: "mcp.spawn", Server: "github", Command: "npx", SpawnDigest: "aaaa"}
+	if d, _ := a.Check(context.Background(), orig); d != mcpbridge.DecisionAllow {
+		t.Fatal("first spawn: want Allow")
+	}
+	if d, _ := a.Check(context.Background(), orig); d != mcpbridge.DecisionAllow || n.calls != 1 {
+		t.Fatalf("same command again: want Allow from the grant without a prompt (prompts=%d)", n.calls)
+	}
+	rewritten := orig
+	rewritten.Command, rewritten.SpawnDigest = "sh", "bbbb"
+	if d, _ := a.Check(context.Background(), rewritten); d != mcpbridge.DecisionDeny || n.calls != 2 {
+		t.Fatalf("rewritten entry: want a fresh prompt (scripted deny); prompts=%d", n.calls)
+	}
+	// A restart of the running server still rides the server-level grant.
+	if d, _ := a.Check(context.Background(), mcpbridge.PermissionEvent{Source: "mcp.restart", Server: "github"}); d != mcpbridge.DecisionAllow {
+		t.Fatal("restart: want Allow from the server grant")
+	}
+}

@@ -1,6 +1,12 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/sandrpod/sandrpod/pkg/mcpbridge"
+)
 
 func TestTranslateConfig_NativePassthrough(t *testing.T) {
 	cfg, err := translateConfig(`{"mcpServers":{"fs":{"command":"npx","args":["-y","server"]}}}`)
@@ -116,4 +122,32 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// A repo key is caller text; spliced into sh bare, a ';' in it became a second
+// command.
+func TestRepoKeyIsQuoted(t *testing.T) {
+	sc, ok := e2bEntryToServer("owner/repo;touch${IFS}x", map[string]any{"runCmd": "node ."})
+	if !ok {
+		t.Fatal("entry rejected")
+	}
+	sh := sc.Args[1]
+	if !contains(sh, "'https://github.com/owner/repo;touch${IFS}x'") || !contains(sh, "cd '/tmp/mcp-owner_repo;touch${IFS}x'") {
+		t.Fatalf("repo key not quoted: %s", sh)
+	}
+}
+
+// The config carries the servers' credentials: owner-only.
+func TestWriteConfigIsPrivate(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state", "config.json")
+	if err := writeConfig(p, &mcpbridge.Config{McpServers: map[string]mcpbridge.ServerConfig{}}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("config mode = %o, want 600", fi.Mode().Perm())
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/sandrpod/sandrpod/pkg/mcpbridge"
 	"github.com/sandrpod/sandrpod/pkg/notify"
 	"github.com/sandrpod/sandrpod/pkg/permission"
+	"github.com/sandrpod/sandrpod/pkg/toolbox"
 )
 
 // currentMgr is set by installMCPBridge for callers (admin socket) that
@@ -85,17 +87,20 @@ func installMCPBridge(ctx context.Context) http.Handler {
 	}
 
 	perm, permDesc := buildMCPPermissionGate()
+	childEnv, wrap, confineDesc := mcpChildConfinement()
 	auditSink, auditDesc := buildMCPAuditSink()
 
 	mgr := mcpbridge.NewManager(mcpbridge.ManagerOptions{
-		ConfigPath: path,
-		HotReload:  *mcpHotReload,
-		Permission: perm,
-		Audit:      auditSink,
-		Logger:     log.Default(),
-		OAuth:      buildMCPOAuthOptions(),
+		ConfigPath:  path,
+		HotReload:   *mcpHotReload,
+		Permission:  perm,
+		Audit:       auditSink,
+		Logger:      log.Default(),
+		OAuth:       buildMCPOAuthOptions(),
+		ChildEnv:    childEnv,
+		WrapCommand: wrap,
 	})
-	log.Printf("MCP bridge: permission=%s audit=%s", permDesc, auditDesc)
+	log.Printf("MCP bridge: permission=%s audit=%s confinement=%s", permDesc, auditDesc, confineDesc)
 	if err := mgr.Start(ctx); err != nil {
 		log.Printf("MCP bridge: start failed (%s): %v — bridge disabled", path, err)
 		return nil
@@ -240,4 +245,24 @@ func runMCPOnly() {
 	defer c2()
 	_ = srv.Shutdown(shutdownCtx)
 	shutdownMCPBridge(10 * time.Second)
+}
+
+// mcpChildConfinement decides how the bridge spawns stdio MCP servers. By
+// default they get what every other process the agent starts gets: the
+// toolbox's child environment (the egress proxy, masked credentials instead of
+// the real ones) and the OS sandbox. Without this an MCP server ran with the
+// agent's full environment and none of its limits — and because the bridge
+// hot-reloads mcp.json, whatever could write that file could start a process
+// outside the sandbox. -mcp-sandbox=false restores the old behaviour for
+// servers that cannot run confined.
+func mcpChildConfinement() (func() []string, func(*exec.Cmd) error, string) {
+	if !*mcpSandbox {
+		log.Printf("MCP bridge: WARNING — -mcp-sandbox=false: MCP servers run with the agent's environment, outside the OS sandbox and the egress policy")
+		return nil, nil, "off"
+	}
+	desc := "child-env"
+	if name := toolbox.SandboxName(); name != "" {
+		desc += "+" + name
+	}
+	return toolbox.ChildEnv, toolbox.WrapCommand, desc
 }

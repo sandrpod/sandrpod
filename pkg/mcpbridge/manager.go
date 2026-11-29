@@ -10,6 +10,7 @@ import (
 	"log"
 	"maps"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +60,17 @@ type ManagerOptions struct {
 	// OAuth enables the browser OAuth flow for entries with `"auth": "oauth"`.
 	// Nil disables it (such entries fail with a clear error). See oauth.go.
 	OAuth *OAuthOptions
+
+	// ChildEnv, when set, is the base environment of every stdio child in
+	// place of this process's own (the entry's env is applied on top). A host
+	// that confines what it spawns passes the environment it gives its other
+	// children — the egress proxy, masked credentials — so an MCP server gets
+	// the same, not the host's real secrets.
+	ChildEnv func() []string
+	// WrapCommand, when set, rewrites each stdio child's command before it
+	// starts, e.g. to run it inside the host's OS sandbox. An error refuses
+	// the spawn rather than starting the child unconfined.
+	WrapCommand func(cmd *exec.Cmd) error
 }
 
 // ChildManager owns the set of stdio children.
@@ -369,11 +381,12 @@ func (m *ChildManager) spawnLocked(ctx context.Context, name string, sc ServerCo
 	}
 	sort.Strings(envKeys)
 	dec, gateErr := m.opts.Permission.Check(ctx, PermissionEvent{
-		Source:  "mcp.spawn",
-		Server:  name,
-		Command: sc.Target(),
-		Args:    sc.Args,
-		EnvKeys: envKeys,
+		Source:      "mcp.spawn",
+		Server:      name,
+		Command:     sc.Target(),
+		Args:        sc.Args,
+		EnvKeys:     envKeys,
+		SpawnDigest: spawnDigest(sc),
 	})
 	if gateErr != nil || dec != DecisionAllow {
 		reason := "permission denied"
@@ -398,6 +411,7 @@ func (m *ChildManager) spawnLocked(ctx context.Context, name string, sc ServerCo
 	if m.oauth != nil {
 		child.oauth = m.oauth
 	}
+	child.childEnv, child.wrapCommand = m.opts.ChildEnv, m.opts.WrapCommand
 	child.configHash = hashServerConfig(sc)
 	if err := child.Start(ctx); err != nil {
 		m.opts.Logger.Printf("mcpbridge: start %q failed: %v", name, err)
@@ -1125,6 +1139,14 @@ func parentDir(p string) string {
 
 // hashServerConfig produces a stable digest of the per-server config used
 // by Reload to detect changes worth restarting for.
+// spawnDigest hashes what a spawn would run — everything in hashServerConfig
+// but the bridge-side options (tool filters, restart policy), which change what
+// is exposed, not what is executed.
+func spawnDigest(sc ServerConfig) string {
+	sc.Sandrpod = nil
+	return hashServerConfig(sc)
+}
+
 func hashServerConfig(sc ServerConfig) string {
 	type stable struct {
 		Command  string

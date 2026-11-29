@@ -227,6 +227,7 @@ var (
 	mcpListen        = flag.String("mcp-listen", envOr("SANDRPOD_MCP_LISTEN", "127.0.0.1:7090"), "HTTP listen address used in --mcp-only mode.")
 	mcpToken         = flag.String("mcp-token", envOr("SANDRPOD_MCP_TOKEN", ""), "Shared secret required on /mcp requests (Authorization: Bearer <token>). Empty disables auth — only safe when the tunnel/listener is itself the trust boundary.")
 	mcpGuardManifest = flag.Bool("mcp-guard-manifest", envBool("SANDRPOD_MCP_GUARD_MANIFEST", false), "Also require -mcp-token on /mcp/manifest. Default false: the manifest is read-only metadata (server names/tool counts, no credentials) and stays reachable with platform auth alone.")
+	mcpSandbox       = flag.Bool("mcp-sandbox", envBool("SANDRPOD_MCP_SANDBOX", true), "Spawn stdio MCP servers like every other sandboxed process: the toolbox's child environment (egress proxy, masked credentials) and the OS sandbox when one is on. false runs them with the agent's own environment, unconfined.")
 	mcpGrantScope    = flag.String("mcp-grant-scope", envOr("SANDRPOD_MCP_GRANT_SCOPE", "server"), "Granularity of dialog-issued MCP call grants: server (an allow covers every non-sensitive tool on that server) | tool (each tool prompts once). Sensitive tools prompt every time in both modes.")
 
 	// Native OAuth for remote MCP servers (mcp.json entries with "auth":

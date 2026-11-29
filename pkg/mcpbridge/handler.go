@@ -124,11 +124,12 @@ func manifestHandler(mgr *ChildManager, includeAuthURL bool) http.HandlerFunc {
 			return
 		}
 		// ?admin=1 on the public mount has the same effect as /admin/manifest.
-		// Safe to honor: the control plane's proxy gates it on sandbox ownership
-		// before forwarding, and the local caller already holds the token.
-		if r.URL.Query().Get("admin") == "1" {
-			includeAuthURL = true
-		}
+		// The control plane's proxy gates it on sandbox ownership before
+		// forwarding, and TokenMiddleware requires the MCP token for it even
+		// where the plain manifest is exempt. Per request: this used to set the
+		// closure's flag, so one ?admin=1 exposed the OAuth links on every
+		// later public manifest.
+		withAuthURL := includeAuthURL || r.URL.Query().Get("admin") == "1"
 		snap := mgr.Snapshot()
 		total, totalRes, totalPrompt := 0, 0, 0
 		for i, s := range snap {
@@ -136,9 +137,8 @@ func manifestHandler(mgr *ChildManager, includeAuthURL bool) http.HandlerFunc {
 				total += s.ToolCount
 				totalRes += s.ResourceCount
 				totalPrompt += s.PromptCount
-				totalPrompt += s.PromptCount
 			}
-			if !includeAuthURL {
+			if !withAuthURL {
 				snap[i].AuthURL = ""
 			}
 		}
