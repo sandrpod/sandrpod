@@ -123,13 +123,43 @@ func (d e2bDeps) portProxy(w http.ResponseWriter, r *http.Request, sandbox strin
 	subpath := "proxy/" + strconv.Itoa(port) + r.URL.Path
 	t, target, err := d.toolboxTarget(sandbox, subpath)
 	if err != nil {
-		return false // unknown/offline sandbox — let the control plane emit the 404
+		return false // unknown/offline sandbox — the gateway answers 404
 	}
+	r = d.withoutPlatformCredentials(r, sandbox, port)
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
 	proxyHTTPStreaming(t, r, target, w)
 	return true
+}
+
+// withoutPlatformCredentials returns a copy of r with this platform's own
+// credentials removed, for handing to a service inside the sandbox. That
+// service runs whatever code the sandbox runs; it must not receive the API key,
+// envd token or preview token a caller used to reach it. An Authorization
+// header that is not ours — the MCP gateway's bearer, say — is kept: the
+// service needs it.
+func (d e2bDeps) withoutPlatformCredentials(r *http.Request, sandbox string, port int) *http.Request {
+	r = r.Clone(r.Context())
+	r.Header.Del("X-API-KEY")
+	r.Header.Del("X-Access-Token")
+	r.Header.Del("X-Sandrpod-Token")
+	if k, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && d.isPlatformCredential(k) {
+		r.Header.Del("Authorization")
+	}
+	if cookies := r.Cookies(); len(cookies) > 0 {
+		r.Header.Del("Cookie")
+		for _, c := range cookies {
+			if c.Name != PreviewCookie {
+				r.AddCookie(c)
+			}
+		}
+	}
+	if q := r.URL.Query(); q.Has("token") && verifyPreviewToken(d.cfg.previewSecret(), q.Get("token"), sandbox, port) {
+		q.Del("token")
+		r.URL.RawQuery = q.Encode()
+	}
+	return r
 }
 
 // e2bHostRouter sends the E2B compatibility layer exactly what the E2B SDK
@@ -190,10 +220,21 @@ func NewE2BGateway(domain string, cfg Config, stores podpkg.Stores,
 }
 
 func newE2BGateway(domain string, d e2bDeps) http.Handler {
+	// The failed-authentication limit (-auth-fail-limit), applied here too: the
+	// gateway is dispatched to ahead of the native middleware, so without this
+	// a key could be guessed on the E2B surface without limit. Same scope as
+	// there: the built-in token scheme only.
+	var locked func(*http.Request) bool
+	var failed func(*http.Request)
+	if gate := authFailLimit; gate != nil && d.cfg.Authenticator == nil {
+		locked = func(r *http.Request) bool { return gate.locked(peerAddr(r)) }
+		failed = func(r *http.Request) { gate.fail(peerAddr(r)) }
+	}
 	return e2bcompat.Handler(e2bcompat.Config{
 		Domain:              domain,
-		Auth:                d.authenticator(),
 		Authz:               d.authz(),
+		AuthLocked:          locked,
+		AuthFailed:          failed,
 		Throttle:            d.throttle,
 		AnonymousThrottle:   d.anonymousThrottle,
 		Authorize:           d.authorizeSandbox,
@@ -232,11 +273,13 @@ func (d e2bDeps) resolveSingleSandbox(ident string) string {
 }
 
 // authorizeSandbox is the data-plane ownership gate (e2bcompat.Config.Authorize):
-// the authenticated Identity may act on the sandbox only if it owns it. Mirrors
-// the control-plane e2bSandboxBackend.owns semantics exactly — ident=="" is the
-// auth-disabled/anonymous case, and an unowned (legacy) record stays world-
-// visible for back-compat, matching canAccessSandbox. An unknown sandbox is
-// allowed through so the downstream toolbox call returns its normal not-found.
+// the authenticated Identity may act on the sandbox only if it owns it.
+// ident=="" passes: on the data plane the gateway yields it only when auth is
+// off or when the sandbox was named by its unguessable hostname (a public
+// port, code contexts, a signed file URL) — never for a caller-chosen id. The
+// control plane does not get the same pass (see e2bSandboxBackend.owns). An
+// unknown sandbox is allowed through so the downstream toolbox call returns
+// its normal not-found.
 func (d e2bDeps) authorizeSandbox(ident, sandbox string) bool {
 	sb, ok := d.sandboxes.Get(sandbox)
 	if !ok {
@@ -339,35 +382,43 @@ func (d e2bDeps) anonymousThrottle(r *http.Request, sandbox string) bool {
 	return d.anonymous.allow(clientIP(r) + "|" + sandbox)
 }
 
-// authz is the tenant-aware resolver: when the host supplied one (a hosted
-// build that issues workspace-scoped keys), the gateway uses it and placement
-// is scoped exactly as on the native API. Without it, Auth stays in charge.
+// open reports a deployment with no authentication at all: no built-in
+// credential and no authenticator brought by an embedding build. Only then
+// does an empty identity mean "anyone may do anything"; everywhere else it is
+// an anonymous caller and owns nothing.
+func (d e2bDeps) open() bool {
+	return d.cfg.Authenticator == nil && d.cfg.E2BAPIKeys == nil && d.cfg.authDisabled()
+}
+
+// authz resolves a presented key for the gateway. An API key resolves to its
+// identity (tenant-aware when the host supplied E2BAPIKeys, so placement is
+// scoped exactly as on the native API). A per-sandbox envd access token
+// resolves to the owner but confined to that one sandbox's data plane: the SDK
+// hands it to whatever talks to envd, often a browser, and it must not double
+// as the owner's API key.
 func (d e2bDeps) authz() func(key string) (e2bcompat.Identity, bool) {
-	if d.cfg.E2BAPIKeys == nil {
-		return nil
-	}
+	keys := d.authenticator()
 	return func(key string) (e2bcompat.Identity, bool) {
-		r, _ := http.NewRequest(http.MethodGet, "/", nil)
-		r.Header.Set("X-Sandrpod-Token", key)
-		if id, err := d.cfg.E2BAPIKeys.Authenticate(r); err == nil {
-			return e2bcompat.Identity{Name: id.Name, Tenant: id.Tenant, Admin: id.IsAdmin()}, true
+		if d.cfg.E2BAPIKeys != nil {
+			r, _ := http.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set("X-Sandrpod-Token", key)
+			if id, err := d.cfg.E2BAPIKeys.Authenticate(r); err == nil {
+				return e2bcompat.Identity{Name: id.Name, Tenant: id.Tenant, Admin: id.IsAdmin()}, true
+			}
+		} else if name, admin, ok := keys(key); ok {
+			return e2bcompat.Identity{Name: name, Admin: admin}, true
 		}
-		// The per-sandbox envd token. The official SDK does not send the API key
-		// to envd at all: it takes envdAccessToken from the create response and
-		// presents it as X-Access-Token on every envd call. A host-supplied
-		// resolver only knows its own keys, so without this fallback every
-		// commands.run / files.* answers 401 while create and kill work — the
-		// most confusing half-working state there is.
-		if owner, ok := d.envdTokenIdentity(key); ok {
-			return e2bcompat.Identity{Name: owner, Admin: false}, true
+		if sb, ok := d.envdTokenSandbox(key); ok {
+			return e2bcompat.Identity{Name: sb.Owner, Sandbox: sb.Name}, true
 		}
 		return e2bcompat.Identity{}, false
 	}
 }
 
+// authenticator resolves API keys (never envd tokens; authz adds those, scoped).
 func (d e2bDeps) authenticator() e2bcompat.Authenticator {
 	return func(key string) (string, bool, bool) {
-		if d.cfg.authDisabled() {
+		if d.open() {
 			// Auth disabled: accept anything, and match the native surface,
 			// whose middleware stores an anonymous *admin* — so per-owner
 			// limits stay off here too rather than capping an open server.
@@ -389,29 +440,36 @@ func (d e2bDeps) authenticator() e2bcompat.Authenticator {
 		if id, ok := resolveToken(d.cfg, key); ok {
 			return id.Name, id.IsAdmin(), true
 		}
-		// Per-sandbox envd access tokens: the gateway mints these (envdToken)
-		// and stores them in a sandbox label. The SDK presents them for envd /
-		// code calls as Authorization: Bearer, so accept a key matching one and
-		// authenticate as the owning sandbox's Identity. resolveToken only knows
-		// server tokens; without this, every envd op 401s once server auth is on
-		// (the local, auth-off harness never exercised this path).
-		// A per-sandbox envd token authenticates as the owning sandbox's
-		// Identity, which is never privileged.
-		id, ok := d.envdTokenIdentity(key)
-		return id, false, ok
+		return "", false, false
 	}
 }
 
-// envdTokenIdentity reports the Identity owning the sandbox whose envd access
-// token equals key. Constant-time compare avoids leaking the token via timing.
-func (d e2bDeps) envdTokenIdentity(key string) (string, bool) {
+// envdTokenSandbox returns the sandbox whose envd access token equals key.
+// Tokens are minted as E2B keys, so anything else is not looked up: every
+// unrecognised credential would otherwise cost a scan of every sandbox.
+// Constant-time compare avoids leaking the token via timing.
+func (d e2bDeps) envdTokenSandbox(key string) (*podpkg.SandboxInfo, bool) {
+	if !e2bcompat.IsE2BKey(key) || d.sandboxes == nil {
+		return nil, false
+	}
 	for _, sb := range d.sandboxes.List() {
 		tok := sb.Labels[e2bEnvdTokenLabel]
 		if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(key)) == 1 {
-			return sb.Owner, true
+			return sb, true
 		}
 	}
-	return "", false
+	return nil, false
+}
+
+// isPlatformCredential reports whether key is one of this platform's own
+// credentials (an API key or an envd token) rather than something an
+// in-sandbox service issued, like the MCP gateway's bearer.
+func (d e2bDeps) isPlatformCredential(key string) bool {
+	if key == "" || d.open() {
+		return false
+	}
+	_, ok := d.authz()(key)
+	return ok
 }
 
 // ─── toolbox call helper ──────────────────────────────────────────────────────
@@ -1154,8 +1212,14 @@ func (b *e2bSandboxBackend) UpdateNetwork(ident, sandboxID string, network *e2bc
 	return nil
 }
 
+// owns is the control-plane ownership rule. An empty identity owns everything
+// only on a server with no authentication at all; anywhere else it is an
+// anonymous caller, and owns nothing.
 func (b *e2bSandboxBackend) owns(ident string, sb *podpkg.SandboxInfo) bool {
-	return ident == "" || sb.Owner == ident
+	if ident == "" {
+		return b.d.open()
+	}
+	return sb.Owner == ident
 }
 
 func (b *e2bSandboxBackend) detailFromInfo(sb *podpkg.SandboxInfo) e2bcompat.SandboxDetail {

@@ -365,7 +365,13 @@ func (e *envd) files(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Write(data)
 	case http.MethodPost, http.MethodPut:
-		writes, perr := collectWrites(r, path)
+		// A signed upload URL was signed for one path: write that path, and
+		// only once, whatever filename the uploading form gave its part.
+		if signedOf(r) && path == "" {
+			http.Error(w, "path query param required", http.StatusBadRequest)
+			return
+		}
+		writes, perr := collectWrites(r, path, signedOf(r))
 		if perr != nil {
 			writeConnectErrStatus(w, http.StatusBadRequest, "invalid_argument", perr.Error())
 			return
@@ -406,7 +412,11 @@ func rawFilename(cd string) string {
 // request. E2B uploads multipart/form-data where each "file" part's FILENAME is
 // the destination path (batch write_files); a single write puts the path in the
 // query too. A raw (octet-stream) body writes the query path.
-func collectWrites(r *http.Request, queryPath string) ([]fileWrite, error) {
+//
+// forcePath (a signed URL) writes the first file part to queryPath and ignores
+// the rest. The whole body is capped at maxUploadBytes either way.
+func collectWrites(r *http.Request, queryPath string, forcePath bool) ([]fileWrite, error) {
+	r.Body = http.MaxBytesReader(nil, r.Body, maxUploadBytes)
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "multipart/") {
 		mr, err := r.MultipartReader()
@@ -433,19 +443,26 @@ func collectWrites(r *http.Request, queryPath string) ([]fileWrite, error) {
 			// Content-Disposition directly — part.FileName() runs filepath.Base
 			// and would drop the directory (/tmp/a.txt → a.txt).
 			p := rawFilename(part.Header.Get("Content-Disposition"))
-			if p == "" {
+			if p == "" || forcePath {
 				p = queryPath
 			}
 			out = append(out, fileWrite{path: p, data: data})
+			if forcePath {
+				break
+			}
 		}
 		return out, nil
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 100<<20))
+	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		return nil, err
 	}
 	return []fileWrite{{path: queryPath, data: data}}, nil
 }
+
+// maxUploadBytes caps one file-write request, multipart included: each part
+// is read into memory, so an uncapped batch upload could exhaust the server.
+const maxUploadBytes = 100 << 20
 
 // ---- connect helpers ----
 

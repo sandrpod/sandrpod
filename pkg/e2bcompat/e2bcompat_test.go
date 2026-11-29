@@ -424,6 +424,7 @@ func TestCodePathAuthRelaxation(t *testing.T) {
 	post := func(h http.Handler, path, key string) int {
 		body, _ := json.Marshal(map[string]string{"code": "echo"})
 		req := httptest.NewRequest("POST", path, bytes.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50000" // an E2B_DEBUG client is local
 		if key != "" {
 			req.Header.Set("X-API-KEY", key)
 		}
@@ -433,6 +434,14 @@ func TestCodePathAuthRelaxation(t *testing.T) {
 	}
 
 	debug := newGW("")
+	// The tolerance is for a local debug client only: the debug listeners
+	// bind every interface.
+	remote := httptest.NewRequest("POST", "/execute", strings.NewReader(`{"code":"echo"}`))
+	remoteRec := httptest.NewRecorder()
+	debug.ServeHTTP(remoteRec, remote)
+	if remoteRec.Code != http.StatusUnauthorized {
+		t.Errorf("/execute no-key from a remote address (debug): want 401, got %d", remoteRec.Code)
+	}
 	// Code path, no credential, debug mode → must NOT 401 (reaches handler).
 	if code := post(debug, "/execute", ""); code == http.StatusUnauthorized {
 		t.Errorf("/execute no-key (debug): want non-401, got 401")

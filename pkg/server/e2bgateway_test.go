@@ -59,24 +59,27 @@ func TestE2BAuthenticator_EnvdToken(t *testing.T) {
 		State:  podpkg.StateRunning,
 		Labels: map[string]string{e2bEnvdTokenLabel: envdTok},
 	})
-	auth := e2bDeps{cfg: Config{Token: "server-tok"}, sandboxes: stores.Sandboxes}.authenticator()
+	authz := e2bDeps{cfg: Config{Token: "server-tok"}, sandboxes: stores.Sandboxes}.authz()
 
 	tests := []struct {
-		name   string
-		key    string
-		wantID string
-		wantOK bool
+		name        string
+		key         string
+		wantID      string
+		wantSandbox string
+		wantOK      bool
 	}{
-		{"server token maps to admin", "server-tok", "admin", true},
-		{"envd token maps to sandbox owner", envdTok, "alice", true},
-		{"unknown key rejected", "nope", "", false},
-		{"empty key rejected", "", "", false},
+		{"server token maps to admin", "server-tok", "admin", "", true},
+		// The owner, but confined to its own sandbox: an envd token is not an
+		// API key for the owner's other sandboxes.
+		{"envd token maps to its sandbox", envdTok, "alice", "e2bxyz", true},
+		{"unknown key rejected", "nope", "", "", false},
+		{"empty key rejected", "", "", "", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			id, _, ok := auth(tc.key)
-			if ok != tc.wantOK || id != tc.wantID {
-				t.Errorf("auth(%q) = (%q, %v), want (%q, %v)", tc.key, id, ok, tc.wantID, tc.wantOK)
+			id, ok := authz(tc.key)
+			if ok != tc.wantOK || id.Name != tc.wantID || id.Sandbox != tc.wantSandbox {
+				t.Errorf("authz(%q) = (%+v, %v), want (%q in %q, %v)", tc.key, id, ok, tc.wantID, tc.wantSandbox, tc.wantOK)
 			}
 		})
 	}

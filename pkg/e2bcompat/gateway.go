@@ -13,6 +13,7 @@ package e2bcompat
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -26,6 +27,7 @@ const (
 	ctxSandbox
 	ctxAdmin
 	ctxTenant
+	ctxSigned
 )
 
 // Authenticator validates a presented E2B key. identity is the string backends
@@ -41,6 +43,12 @@ type Identity struct {
 	Name   string
 	Tenant string
 	Admin  bool
+	// Sandbox, when set, confines the key to that one sandbox's data plane
+	// (envd, code interpreter, its ports). It is how a per-sandbox envd access
+	// token is told apart from an API key: the SDK hands that token to whatever
+	// talks to envd — often a browser — so it must not also create, list or
+	// kill the owner's other sandboxes.
+	Sandbox string
 }
 
 // Config wires the gateway.
@@ -67,8 +75,16 @@ type Config struct {
 	// the host keys this by client IP and sandbox instead. Returning false
 	// rejects the request with 429. Authenticated requests do not consult it.
 	AnonymousThrottle func(r *http.Request, sandbox string) bool
-	Sandboxes         SandboxBackend
-	Envd              EnvdBackend
+	// AuthLocked, when set, is asked before a presented credential is checked;
+	// true refuses the request with 429 without looking at the credential, so
+	// an address that keeps guessing gets no answer either way. AuthFailed is
+	// told about each request refused with 401 for a wrong credential. Together
+	// they let the host apply its failed-authentication limit here, which its
+	// own middleware never sees.
+	AuthLocked func(r *http.Request) bool
+	AuthFailed func(r *http.Request)
+	Sandboxes  SandboxBackend
+	Envd       EnvdBackend
 	// Code, when set, backs the code-interpreter run_code surface reached at
 	// <CodePort>-<sandboxID>.<domain>/execute. CodePort defaults to 49999.
 	Code     CodeInterpreter
@@ -194,13 +210,23 @@ func Handler(cfg Config) http.Handler {
 		if key == "" {
 			key = r.Header.Get("X-Access-Token")
 		}
+		if key != "" && cfg.AuthLocked != nil && cfg.AuthLocked(r) {
+			if healthProbe {
+				writeErr(w, http.StatusBadGateway, "sandbox is not running")
+				return
+			}
+			w.Header().Set("Retry-After", "60")
+			writeErr(w, http.StatusTooManyRequests, "too many failed authentication attempts from this address")
+			return
+		}
 		var ident string
-		var admin, ok bool
-		var tenant string
+		var admin, ok, signed bool
+		var tenant, scoped string
+		anonDebug := false
 		if cfg.Authz != nil {
 			// The richer resolver wins when the host supplied one.
 			if id, okz := cfg.Authz(key); okz {
-				ident, admin, ok, tenant = id.Name, id.Admin, true, id.Tenant
+				ident, admin, ok, tenant, scoped = id.Name, id.Admin, true, id.Tenant, id.Sandbox
 			}
 		} else if cfg.Auth != nil {
 			ident, admin, ok = cfg.Auth(key)
@@ -222,7 +248,7 @@ func Handler(cfg Config) http.Handler {
 				}
 				if cfg.VerifyFileSignature(sandbox, q.Get("path"), operation,
 					q.Get("username"), sig, expiration) {
-					ident, admin, tenant, ok = "", false, "", true
+					ident, admin, tenant, ok, signed = "", false, "", true, true
 				}
 			}
 		}
@@ -236,7 +262,9 @@ func Handler(cfg Config) http.Handler {
 			// credential either. In path/debug mode (no vanity domain) tolerate
 			// that too, so the debug port stays usable against an auth-enabled
 			// server; the single-sandbox resolver still scopes execution.
-			debugCodePath := cfg.Domain == "" && key == "" &&
+			// Loopback only: that is where an E2B_DEBUG client sends it (get_host
+			// answers localhost), and the debug listeners bind every interface.
+			debugCodePath := cfg.Domain == "" && key == "" && isLoopback(r.RemoteAddr) &&
 				(r.URL.Path == "/execute" || codeCtxPath)
 			// A public port is a capability, not an API-key surface. An in-sandbox
 			// service may carry its *own* Bearer token (the E2B MCP gateway does):
@@ -245,6 +273,9 @@ func Handler(cfg Config) http.Handler {
 			// that was meant to be anonymous. Keep the header for the proxy.
 			anonAllowed := hostScopedCtx || publicPort
 			if !debugCodePath && !anonAllowed {
+				if key != "" && cfg.AuthFailed != nil {
+					cfg.AuthFailed(r)
+				}
 				writeErr(w, http.StatusUnauthorized, "unauthorized: missing or invalid API key")
 				return
 			}
@@ -257,10 +288,12 @@ func Handler(cfg Config) http.Handler {
 				return
 			}
 			ident, admin = "", false // anonymous; scoped by the resolver or by the Host
+			anonDebug = debugCodePath
 		}
 		r = r.WithContext(context.WithValue(r.Context(), ctxIdent, ident))
 		r = r.WithContext(context.WithValue(r.Context(), ctxAdmin, admin))
 		r = r.WithContext(context.WithValue(r.Context(), ctxTenant, tenant))
+		r = r.WithContext(context.WithValue(r.Context(), ctxSigned, signed))
 
 		if cfg.Throttle != nil && !cfg.Throttle(ident, admin) {
 			writeErr(w, http.StatusTooManyRequests, "rate limit exceeded")
@@ -269,7 +302,9 @@ func Handler(cfg Config) http.Handler {
 
 		// Fall back to the headers / single-sandbox resolver when the Host did
 		// not name a sandbox (e.g. the fixed E2B_SANDBOX_URL in debug mode).
-		if sandbox == "" {
+		// An anonymous debug request does not get to name its target: it is
+		// resolved below, never taken from a header the caller wrote.
+		if sandbox == "" && !anonDebug {
 			if sid := r.Header.Get("E2b-Sandbox-Id"); sid != "" {
 				sandbox = sid
 			} else {
@@ -280,6 +315,11 @@ func Handler(cfg Config) http.Handler {
 		if sandbox == "debug_sandbox_id" {
 			sandbox = ""
 		}
+		// A key confined to one sandbox reaches that sandbox and no other.
+		if sandbox == "" && scoped != "" {
+			sandbox = scoped
+		}
+		outOfScope := scoped != "" && sandbox != scoped
 		if p := r.Header.Get("E2b-Sandbox-Port"); p == strconv.Itoa(codePort) {
 			isCode = true
 		}
@@ -297,7 +337,7 @@ func Handler(cfg Config) http.Handler {
 			// Gone, not ours, or not answering all collapse to the same 502 the
 			// SDK expects — and unlike the 404 used elsewhere it reveals nothing
 			// extra, since a 200 already distinguishes a reachable sandbox.
-			unreachable := sandbox == "" ||
+			unreachable := sandbox == "" || outOfScope ||
 				(cfg.Authorize != nil && !cfg.Authorize(ident, sandbox))
 			if !unreachable && cfg.Forwarder != nil && cfg.Forwarder(w, r, sandbox) {
 				return // tunnel lives on a peer node; it answered
@@ -326,7 +366,7 @@ func Handler(cfg Config) http.Handler {
 			// sandbox the caller doesn't own even exists. Checked on the entry
 			// node — Owner lives in the shared store, no tunnel needed — so an
 			// unauthorized cross-tenant request never gets forwarded.
-			if sandbox != "" && cfg.Authorize != nil && !cfg.Authorize(ident, sandbox) {
+			if outOfScope || (sandbox != "" && cfg.Authorize != nil && !cfg.Authorize(ident, sandbox)) {
 				writeErr(w, http.StatusNotFound, "sandbox not found")
 				return
 			}
@@ -358,7 +398,7 @@ func Handler(cfg Config) http.Handler {
 				// Ownership gate (see the envd/code branch above): the generic
 				// port proxy reaches arbitrary in-sandbox services, so the same
 				// cross-tenant check applies before forwarding or proxying.
-				if cfg.Authorize != nil && !cfg.Authorize(ident, sandbox) {
+				if outOfScope || (cfg.Authorize != nil && !cfg.Authorize(ident, sandbox)) {
 					writeErr(w, http.StatusNotFound, "sandbox not found")
 					return
 				}
@@ -370,6 +410,18 @@ func Handler(cfg Config) http.Handler {
 					return
 				}
 			}
+		}
+		// A sandbox hostname never reaches the control plane. Its requests may be
+		// anonymous by design (a public port), so falling through here — say for
+		// an id that does not exist — answered /sandboxes with no identity at all.
+		if hostPort > 0 {
+			writeErr(w, http.StatusNotFound, "sandbox not found")
+			return
+		}
+		// An envd access token is not an API key.
+		if scoped != "" {
+			writeErr(w, http.StatusUnauthorized, "unauthorized: an envd access token only reaches its own sandbox")
+			return
 		}
 		cpMux.ServeHTTP(w, r)
 	})
@@ -452,6 +504,23 @@ func adminOf(r *http.Request) bool {
 func tenantOf(r *http.Request) string {
 	v, _ := r.Context().Value(ctxTenant).(string)
 	return v
+}
+
+// signedOf reports whether the request was admitted by a signed file URL rather
+// than by a credential. Such a request may touch only the path it was signed for.
+func signedOf(r *http.Request) bool {
+	v, _ := r.Context().Value(ctxSigned).(bool)
+	return v
+}
+
+// isLoopback reports whether a RemoteAddr is a loopback address.
+func isLoopback(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // sandboxOf returns the sandbox ID for an envd request. It prefers the ctx

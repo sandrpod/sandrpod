@@ -81,14 +81,15 @@ func verifyPreviewToken(secret []byte, token, sandbox string, port int) bool {
 //
 //  1. a signed ?token= (set as a cookie and then relied on by the page);
 //  2. the sandbox's cookie;
-//  3. any valid platform credential in the request (API keys make the E2B SDK's
-//     envd and port calls work unchanged);
+//  3. a platform credential of the sandbox's owner (or an administrator), or
+//     the sandbox's own envd token — any valid key used to pass, which let one
+//     tenant open another's desktop;
 //  4. everything, when the deployment has no auth at all.
 //
 // It returns the identity name when one was established, and whether the caller
 // authenticated at all (so the caller can decide between 401 and 403).
 func (d e2bDeps) previewAuthorized(w http.ResponseWriter, r *http.Request, sandbox string, port int) bool {
-	if d.cfg.authDisabled() {
+	if d.open() {
 		return true
 	}
 	secret := d.cfg.previewSecret()
@@ -122,10 +123,42 @@ func (d e2bDeps) previewAuthorized(w http.ResponseWriter, r *http.Request, sandb
 	if auth == nil {
 		auth = d.cfg // the Config implements the built-in token scheme
 	}
+	var owner string
+	if d.sandboxes != nil {
+		if sb, ok := d.sandboxes.Get(sandbox); ok {
+			owner = sb.Owner
+		}
+	}
 	if id, err := auth.Authenticate(r); err == nil && id.Name != "" {
-		return true
+		if id.IsAdmin() || (owner != "" && id.Name == owner) {
+			return true
+		}
+	}
+	// The gateway's own credentials: an E2B API key, or this sandbox's envd
+	// token, in any header the SDK uses.
+	for _, key := range presentedKeys(r) {
+		if id, ok := d.authz()(key); ok {
+			if id.Admin || (id.Sandbox == "" && owner != "" && id.Name == owner) || id.Sandbox == sandbox {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+// presentedKeys lists every credential a request carries in the headers the
+// E2B SDK and the native API use.
+func presentedKeys(r *http.Request) []string {
+	var out []string
+	for _, h := range []string{"X-API-KEY", "X-Access-Token", "X-Sandrpod-Token"} {
+		if k := r.Header.Get(h); k != "" {
+			out = append(out, k)
+		}
+	}
+	if k, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && k != "" {
+		out = append(out, k)
+	}
+	return out
 }
 
 // handlePreviewURL serves GET /api/v1/sandboxes/{name}/preview/{port}: the
