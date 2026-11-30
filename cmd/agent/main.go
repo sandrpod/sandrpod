@@ -1423,6 +1423,13 @@ func newAgentMux(tb http.Handler, sandboxName string, mcpBridge http.Handler) ht
 		}
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = "/" + sub
+		// The bridge is mounted on this mux, not on the toolbox, so
+		// /toolbox/<name>/mcp — the documented sandbox MCP URL, which a poder
+		// serves from its toolbox — has to be sent to it here, or it answers 404.
+		if mcpBridge != nil && (sub == "mcp" || strings.HasPrefix(sub, "mcp/")) {
+			mcpBridge.ServeHTTP(w, r2)
+			return
+		}
 		tb.ServeHTTP(w, r2)
 	})
 
