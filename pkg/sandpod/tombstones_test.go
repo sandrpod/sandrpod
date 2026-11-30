@@ -45,3 +45,27 @@ func TestTombstones_Concurrent(t *testing.T) {
 	}
 	<-done
 }
+
+// A retrying client re-arms its tombstone; the cap stops that from lasting
+// forever, so a machine deleted and then reinstalled can register again.
+func TestTombstones_ExtendIsBounded(t *testing.T) {
+	ts := NewTombstones(time.Second)
+	if ts.Extend("absent", time.Minute) {
+		t.Error("Extend on an unknown id reported it held")
+	}
+	ts.Add("poder-x")
+	time.Sleep(300 * time.Millisecond) // past the cap, inside the TTL
+	start := time.Now()
+	if !ts.Extend("poder-x", 200*time.Millisecond) {
+		t.Fatal("Extend on a live tombstone reported it gone")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatal("test is too slow to distinguish the cases")
+	}
+	// The expiry is still the one Add set: had Extend re-armed it, the entry
+	// would live another second from now.
+	time.Sleep(800 * time.Millisecond)
+	if ts.Contains("poder-x") {
+		t.Fatal("the tombstone outlived its TTL: Extend ignored the cap")
+	}
+}

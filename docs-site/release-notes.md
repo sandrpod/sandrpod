@@ -5,6 +5,15 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.15
+
+A deleted machine can register again.
+
+| Area | What changed |
+|---|---|
+| Agent registration | Deleting a direct (agent) sandbox tombstones its workspace + display name so the retrying agent cannot recreate it. The tombstone was re-armed on every rejected attempt, so an agent that retries forever kept the machine refused with `410 Gone` forever — delete the record, reinstall, and it never came back |
+| Now | The refresh is bounded at ten minutes from the delete: the delete stays effective while someone is watching, and afterwards the agent is admitted again |
+
 ## 0.13.14
 
 One fix, for employee-PC agents.

@@ -183,6 +183,14 @@ func failJobsFor(jobs podpkg.JobRepository, sandboxKey, reason string) {
 // person asking for it back.
 var sandboxTombstones = podpkg.NewTombstones(5 * time.Minute)
 
+// sandboxTombstoneMax bounds how long a retrying agent can hold its own
+// tombstone open. The rejection path re-arms the entry on every attempt so a
+// deleted record does not quietly come back; without a cap, though, a machine
+// that was deleted and then reinstalled could never register again — its agent
+// retries forever. After this long the tombstone is allowed to lapse and the
+// agent is admitted.
+const sandboxTombstoneMax = 10 * time.Minute
+
 // sandboxTombstoneKey scopes a deletion to one workspace: "macbook" in another
 // tenant is a different sandbox and must not be blocked by this one's delete.
 func sandboxTombstoneKey(owner, display string) string { return owner + "\x00" + display }
@@ -753,8 +761,10 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 		// Without the refresh it would come back after the window closed, and the
 		// delete would appear to have failed five minutes later — which is worse
 		// than appearing to fail immediately, because nobody is watching by then.
+		// The refresh is bounded by sandboxTombstoneMax: a machine that was
+		// deleted and then deliberately reinstalled is allowed back in.
 		if sandboxTombstones.Contains(tombKey) {
-			sandboxTombstones.Add(tombKey)
+			sandboxTombstones.Extend(tombKey, sandboxTombstoneMax)
 			logDeletedRejection(displayName)
 			http.Error(w, "sandbox was deleted", http.StatusGone)
 			return

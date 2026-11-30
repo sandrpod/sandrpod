@@ -3,7 +3,23 @@
 The running, per-commit list is [CHANGELOG.md](../CHANGELOG.md); the public
 narrative version is [docs.sandrpod.com/release-notes](https://docs.sandrpod.com/release-notes).
 
-## 0.13.14 (current)
+## 0.13.15 (current)
+
+A machine can be re-registered after its sandbox was deleted.
+
+Deleting a direct (agent) sandbox tombstones its workspace + display name, so
+the agent — still running and retrying — cannot recreate the record it was just
+removed with. The tombstone was re-armed on every rejected attempt, which meant
+an agent that retries forever held it open forever: delete the record, reinstall
+the agent, and the machine was refused with `410 Gone` indefinitely.
+
+The refresh is now bounded at ten minutes from the delete. The delete stays
+effective for as long as an operator is watching it happen, and after that the
+agent is admitted again — which is what the installer already promises ("removing
+it from the console only drops the record; this service keeps reconnecting until
+it is stopped here").
+
+## 0.13.14
 
 The documented sandbox MCP URL now works on a direct agent too.
 

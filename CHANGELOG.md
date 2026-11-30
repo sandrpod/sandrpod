@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ---
 
+## [0.13.15] - 2026-12-01
+
+### Fixed
+
+- **A machine deleted in the console can be re-registered.** Deleting a direct
+  (agent) sandbox tombstones its workspace + display name so the agent, which is
+  still running and retrying, cannot recreate the record it was just removed
+  with. The tombstone was re-armed on *every* rejected attempt, so an agent that
+  retries forever held it open forever — deleting the record and then
+  reinstalling the agent left the machine permanently refused with 410 and no
+  way back short of restarting the server. The refresh is now bounded
+  (`sandboxTombstoneMax`, 10 minutes from the delete): the delete stays
+  effective while somebody is watching, and afterwards the agent is admitted
+  again.
+
 ## [0.13.14] - 2026-12-01
 
 ### Fixed
