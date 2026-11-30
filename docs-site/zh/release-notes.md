@@ -5,6 +5,15 @@ description: 每个版本改了什么，其中哪些改动会破坏东西。
 
 # 发布说明
 
+## 0.13.14
+
+一处修复，针对员工机 agent。
+
+| 领域 | 改了什么 |
+|---|---|
+| agent | `/api/v1/sandboxes/<name>/toolbox/mcp` 现在能在直连 agent 上到达 MCP 桥：之前它被转给内嵌 toolbox，返回 404（`mcp/manifest` 同）。容器沙箱不受影响 |
+| 范围 | 只改 `mcp` 子路径，其余 `/toolbox/` 请求仍交给 toolbox；`-mcp-enabled=false` 时行为不变 |
+
 ## 0.13.13
 
 沙箱自带的 MCP 端点现在也带工作类工具。

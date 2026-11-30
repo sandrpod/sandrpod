@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ---
 
+## [0.13.14] - 2026-12-01
+
+### Fixed
+
+- **The sandbox MCP URL works on a direct agent.** The documented
+  `/api/v1/sandboxes/<name>/toolbox/mcp` reaches a container sandbox because the
+  poder hands it to the toolbox, which mounts `/mcp`. `sandrpod-agent` mounts the
+  bridge on its own mux, so its `/toolbox/` rewrite sent the request to the
+  embedded toolbox, which answered 404. An `mcp` sub-path is now routed to the
+  bridge (and `mcp/manifest` with it); every other sub-path still goes to the
+  toolbox.
+
 ## [0.13.13] - 2026-11-29
 
 ### Added

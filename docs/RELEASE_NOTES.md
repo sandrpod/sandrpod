@@ -3,7 +3,18 @@
 The running, per-commit list is [CHANGELOG.md](../CHANGELOG.md); the public
 narrative version is [docs.sandrpod.com/release-notes](https://docs.sandrpod.com/release-notes).
 
-## 0.13.13 (current)
+## 0.13.14 (current)
+
+The documented sandbox MCP URL now works on a direct agent too.
+
+`/api/v1/sandboxes/<name>/toolbox/mcp` reaches a container sandbox because the
+poder hands the request to the toolbox, which mounts `/mcp`. `sandrpod-agent`
+mounts the bridge on its own mux, so its `/toolbox/` rewrite sent the request to
+the embedded toolbox and the URL answered 404. An `mcp` sub-path (and
+`mcp/manifest`) now goes to the bridge; every other sub-path still goes to the
+toolbox, and with the bridge disabled the old behaviour is unchanged.
+
+## 0.13.13
 
 The sandbox's own MCP endpoint now carries the work tools.
 

@@ -5,6 +5,15 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.14
+
+One fix, for employee-PC agents.
+
+| Area | What changed |
+|---|---|
+| Agent | `/api/v1/sandboxes/<name>/toolbox/mcp` now reaches the MCP bridge on a direct agent; it used to hit the embedded toolbox and answer 404 (`mcp/manifest` too). Container sandboxes were never affected |
+| Scope | Only the `mcp` sub-path is rerouted; every other `/toolbox/` request still goes to the toolbox, and with `-mcp-enabled=false` nothing changes |
+
 ## 0.13.13
 
 The sandbox's MCP endpoint now carries the work tools.
