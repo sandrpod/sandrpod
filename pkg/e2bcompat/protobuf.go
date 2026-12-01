@@ -72,6 +72,22 @@ func decodeProcessConfig(b []byte) ProcessConfig {
 			}
 			b = b[vn:]
 			cfg.Args = append(cfg.Args, v)
+		case num == 3 && typ == protowire.BytesType: // envs (map<string,string>)
+			// Each map entry is a message {key=1, value=2}. Dropping this field
+			// silently ran commands without the environment the SDK asked for
+			// (commands.run(envs=…) and pty.create(envs=…) on a binary client).
+			entry, vn := protowire.ConsumeBytes(b)
+			if vn < 0 {
+				return cfg
+			}
+			b = b[vn:]
+			k, val := decodeMapEntry(entry)
+			if k != "" {
+				if cfg.Envs == nil {
+					cfg.Envs = map[string]string{}
+				}
+				cfg.Envs[k] = val
+			}
 		case num == 4 && typ == protowire.BytesType: // cwd (optional)
 			v, vn := protowire.ConsumeString(b)
 			if vn < 0 {
@@ -247,4 +263,38 @@ func procEndEvent(exitCode int32, status string) []byte {
 	end = protowire.AppendTag(end, 3, protowire.BytesType)
 	end = protowire.AppendString(end, status)
 	return wrapStartResponse(encodeMsgField(3, end))
+}
+
+// decodeMapEntry decodes a protobuf map entry message {key=1, value=2}.
+func decodeMapEntry(b []byte) (key, value string) {
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return key, value
+		}
+		b = b[n:]
+		switch {
+		case num == 1 && typ == protowire.BytesType:
+			v, vn := protowire.ConsumeString(b)
+			if vn < 0 {
+				return key, value
+			}
+			b = b[vn:]
+			key = v
+		case num == 2 && typ == protowire.BytesType:
+			v, vn := protowire.ConsumeString(b)
+			if vn < 0 {
+				return key, value
+			}
+			b = b[vn:]
+			value = v
+		default:
+			fn := protowire.ConsumeFieldValue(num, typ, b)
+			if fn < 0 {
+				return key, value
+			}
+			b = b[fn:]
+		}
+	}
+	return key, value
 }

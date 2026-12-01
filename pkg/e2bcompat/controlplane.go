@@ -25,6 +25,28 @@ var ErrQuotaExceeded = errors.New("sandbox quota exceeded")
 // the same condition; the E2B surface says it in its own vocabulary.
 var ErrAlreadyExists = errors.New("sandbox already exists")
 
+// decodeBody decodes a JSON request body into v. An empty body is accepted (the
+// caller's defaults apply); malformed JSON and an over-limit body are refused
+// with 400/413 instead of being run as zero values — a `timeout` of 0 from a
+// typo is indistinguishable from an omitted one once decoded, and the caller
+// gets no signal either way.
+func decodeBody(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
+	if limit > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
+	err := json.NewDecoder(r.Body).Decode(v)
+	if err == nil || errors.Is(err, io.EOF) {
+		return true
+	}
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return false
+	}
+	writeErr(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+	return false
+}
+
 // SandboxBackend is what the control plane needs from SandrPod. The server
 // implements it over its scheduler/store; tests use a fake. `identity` is the
 // resolved API key (already authenticated) so the backend can attribute
@@ -136,8 +158,11 @@ func (c *controlPlane) handleSandboxes(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		var req NewSandbox
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && err.Error() != "EOF" {
-			writeErr(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		if !decodeBody(w, r, 1<<20, &req) {
+			return
+		}
+		if req.Timeout < 0 {
+			writeErr(w, http.StatusBadRequest, "timeout must not be negative")
 			return
 		}
 		if req.Timeout == 0 {
@@ -217,7 +242,13 @@ func (c *controlPlane) handleSandboxByID(w http.ResponseWriter, r *http.Request)
 
 	case action == "timeout" && r.Method == http.MethodPost:
 		var req SetTimeoutRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeBody(w, r, 64<<10, &req) {
+			return
+		}
+		if req.Timeout <= 0 {
+			writeErr(w, http.StatusBadRequest, "timeout must be a positive number of seconds")
+			return
+		}
 		if !c.backend.SetTimeout(ident, sandboxID, req.Timeout) {
 			writeErr(w, http.StatusNotFound, "sandbox not found")
 			return
@@ -226,7 +257,9 @@ func (c *controlPlane) handleSandboxByID(w http.ResponseWriter, r *http.Request)
 
 	case action == "refreshes" && r.Method == http.MethodPost:
 		var req RefreshRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeBody(w, r, 64<<10, &req) {
+			return
+		}
 		secs := req.Duration
 		if secs <= 0 {
 			secs = DefaultTimeoutSeconds
@@ -244,7 +277,9 @@ func (c *controlPlane) handleSandboxByID(w http.ResponseWriter, r *http.Request)
 		// unsupported for direct-agent sandboxes, where we fall back to a plain
 		// get.
 		var req ResumeRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeBody(w, r, 64<<10, &req) {
+			return
+		}
 		if detail, ok := c.backend.ResumeSandbox(ident, sandboxID, req.Timeout); ok {
 			writeJSON(w, http.StatusOK, detail)
 			return
@@ -268,7 +303,9 @@ func (c *controlPlane) handleSandboxByID(w http.ResponseWriter, r *http.Request)
 
 	case action == "resume" && r.Method == http.MethodPost:
 		var req ResumeRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeBody(w, r, 64<<10, &req) {
+			return
+		}
 		secs := req.Timeout
 		if secs <= 0 {
 			secs = DefaultTimeoutSeconds
@@ -332,7 +369,9 @@ func (c *controlPlane) handleSandboxByID(w http.ResponseWriter, r *http.Request)
 			Timeout int32 `json:"timeout,omitempty"`
 			Count   int32 `json:"count,omitempty"`
 		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+		if !decodeBody(w, r, 64<<10, &req) {
+			return
+		}
 		if req.Count <= 0 {
 			req.Count = 1
 		}
@@ -360,7 +399,9 @@ func (c *controlPlane) handleSandboxByID(w http.ResponseWriter, r *http.Request)
 		var req struct {
 			Name string `json:"name,omitempty"`
 		}
-		_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+		if !decodeBody(w, r, 64<<10, &req) {
+			return
+		}
 		info, err := sbk.CreateSnapshot(ident, sandboxID, req.Name)
 		if err != nil {
 			var invalid InvalidError

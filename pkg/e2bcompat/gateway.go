@@ -469,7 +469,10 @@ func envdHostRe(domain string) *regexp.Regexp {
 	if domain == "" {
 		return nil
 	}
-	return regexp.MustCompile(`^(\d+)-([a-zA-Z0-9_-]+)\.` + regexp.QuoteMeta(domain) + `$`)
+	// The domain is folded to lowercase: callers match against a lowercased
+	// Host (see hostOnly), and DNS names are case-insensitive.
+	re := `^(\d+)-([a-zA-Z0-9_-]+)\.` + regexp.QuoteMeta(strings.ToLower(domain)) + `$`
+	return regexp.MustCompile(re)
 }
 
 func isEnvdPath(p string) bool {
@@ -478,11 +481,14 @@ func isEnvdPath(p string) bool {
 		p == "/files"
 }
 
+// hostOnly strips the port and folds case: DNS names are case-insensitive
+// (RFC 4343), and the sandbox routers below match a lowercase domain. A Host of
+// 49983-SB-1.SANDBOX.EXAMPLE.COM otherwise falls through to the control plane.
 func hostOnly(host string) string {
 	if h, _, ok := strings.Cut(host, ":"); ok {
-		return h
+		host = h
 	}
-	return host
+	return strings.ToLower(host)
 }
 
 // identOf returns the authenticated identity stashed by the gateway.

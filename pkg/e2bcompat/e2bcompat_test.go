@@ -314,6 +314,12 @@ func TestEnvd_ProcessStartStream(t *testing.T) {
 	if len(frames) < 3 {
 		t.Fatalf("want >=3 frames (start,data,end + eos), got %d: %v", len(frames), frames)
 	}
+	// The command must actually reach the backend: a decoder that silently
+	// returns an empty ProcessConfig still produces a valid-looking stream.
+	// stdout travels base64-encoded; "hello from echo" is aGVsbG8gZnJvbSBlY2hv.
+	if raw, _ := json.Marshal(frames); !strings.Contains(string(raw), "aGVsbG8gZnJvbSBlY2hv") {
+		t.Fatalf("the start request was not decoded: %s", raw)
+	}
 	// First frame is a start event with a pid.
 	if _, ok := frames[0]["event"].(map[string]any)["start"]; !ok {
 		t.Errorf("first frame not a start event: %v", frames[0])

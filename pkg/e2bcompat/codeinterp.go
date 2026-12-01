@@ -65,7 +65,9 @@ func (c *codeInterp) contexts(w http.ResponseWriter, r *http.Request) {
 			Language string `json:"language"`
 			Cwd      string `json:"cwd"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if !decodeBody(w, r, 64<<10, &req) {
+			return
+		}
 		ctx, err := c.backend.CreateContext(sid, req.Language, req.Cwd)
 		if err != nil {
 			writeConnectErr(w, err)

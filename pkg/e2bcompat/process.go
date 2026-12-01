@@ -72,7 +72,11 @@ func (e *envd) procBackend() (EnvdProcBackend, bool) {
 // procStart handles the Start server-stream. With a rich backend it proxies to
 // the async process table; otherwise it falls back to the buffered synth.
 func (e *envd) procStart(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+	if err != nil {
+		writeBodyReadError(w, err)
+		return
+	}
 	proto := isProtoContentType(r.Header.Get("Content-Type"))
 	msg := stripEnvelope(body)
 
@@ -91,7 +95,10 @@ func (e *envd) procStart(w http.ResponseWriter, r *http.Request) {
 		cfg, pty, stdin = decodeStartRequestFull(msg)
 	} else {
 		var req startReq
-		_ = json.Unmarshal(msg, &req)
+		if err := decodeJSONBody(msg, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		cfg = req.Process
 		stdin = req.Stdin
 		if req.PTY != nil {
@@ -113,7 +120,11 @@ func (e *envd) procConnect(w http.ResponseWriter, r *http.Request) {
 		writeConnectErrStatus(w, http.StatusNotImplemented, "unimplemented", "connect not supported")
 		return
 	}
-	body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeBodyReadError(w, err)
+		return
+	}
 	proto := isProtoContentType(r.Header.Get("Content-Type"))
 	msg := stripEnvelope(body)
 	var pid uint32
@@ -125,7 +136,12 @@ func (e *envd) procConnect(w http.ResponseWriter, r *http.Request) {
 				PID uint32 `json:"pid"`
 			} `json:"process"`
 		}
-		_ = json.Unmarshal(msg, &req)
+		if len(msg) > 0 {
+			if err := json.Unmarshal(msg, &req); err != nil {
+				writeConnectErrStatus(w, http.StatusBadRequest, "invalid_argument", "invalid request body: "+err.Error())
+				return
+			}
+		}
 		pid = req.Process.PID
 	}
 	rc, err := pb.ConnectProc(sandboxOf(r), pid)
@@ -182,16 +198,20 @@ func (e *envd) procSendInput(w http.ResponseWriter, r *http.Request) {
 				PID uint32 `json:"pid"`
 			} `json:"process"`
 			Input struct {
-				Stdin []byte `json:"stdin"`
-				PTY   []byte `json:"pty"`
+				Stdin *[]byte `json:"stdin"`
+				PTY   *[]byte `json:"pty"`
 			} `json:"input"`
 		}
-		_ = json.Unmarshal(body, &req)
+		if err := decodeJSONBody(body, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		pid = req.Process.PID
-		if len(req.Input.PTY) > 0 {
-			data, isPTY = req.Input.PTY, true
-		} else {
-			data = req.Input.Stdin
+		// Presence, not length: an empty write to a PTY is still a PTY write.
+		if req.Input.PTY != nil {
+			data, isPTY = *req.Input.PTY, true
+		} else if req.Input.Stdin != nil {
+			data = *req.Input.Stdin
 		}
 	}
 	if err := pb.SendProcInput(sandboxOf(r), pid, data, isPTY); err != nil {
@@ -225,7 +245,10 @@ func (e *envd) procSendSignal(w http.ResponseWriter, r *http.Request) {
 			} `json:"process"`
 			Signal any `json:"signal"`
 		}
-		_ = json.Unmarshal(body, &req)
+		if err := decodeJSONBody(body, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		pid = req.Process.PID
 		signal = signalNumber(req.Signal)
 	}
@@ -256,7 +279,10 @@ func (e *envd) procCloseStdin(w http.ResponseWriter, r *http.Request) {
 				PID uint32 `json:"pid"`
 			} `json:"process"`
 		}
-		_ = json.Unmarshal(body, &req)
+		if err := decodeJSONBody(body, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		pid = req.Process.PID
 	}
 	if err := pb.CloseProcStdin(sandboxOf(r), pid); err != nil {
@@ -289,7 +315,10 @@ func (e *envd) procUpdate(w http.ResponseWriter, r *http.Request) {
 				Size PTYSize `json:"size"`
 			} `json:"pty"`
 		}
-		_ = json.Unmarshal(body, &req)
+		if err := decodeJSONBody(body, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		pid, rows, cols = req.Process.PID, req.PTY.Size.Rows, req.PTY.Size.Cols
 	}
 	if err := pb.ResizeProc(sandboxOf(r), pid, rows, cols); err != nil {

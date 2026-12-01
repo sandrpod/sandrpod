@@ -177,10 +177,11 @@ func (d e2bDeps) withoutPlatformCredentials(r *http.Request, sandbox string, por
 // primary surface, and switching on compatibility for existing E2B users
 // should cost nothing.
 func e2bHostRouter(domain string, gateway, next http.Handler) http.Handler {
-	apiHost := "api." + domain
+	apiHost := strings.ToLower("api." + domain)
 	sandboxHost := e2bcompat.EnvdHostPattern(domain)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
+		// DNS names are case-insensitive (RFC 4343); the patterns are lowercase.
+		host := strings.ToLower(r.Host)
 		if i := strings.IndexByte(host, ':'); i >= 0 {
 			host = host[:i]
 		}

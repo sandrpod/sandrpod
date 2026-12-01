@@ -15,6 +15,7 @@ package e2bcompat
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -76,23 +77,36 @@ func (n *E2BNetwork) UnmarshalJSON(b []byte) error {
 		}
 		return nil, false
 	}
+	// A field of the wrong type must fail the request, not be dropped: an empty
+	// allow-list is "no restriction" downstream (pkg/server/e2bgateway.go), so
+	// ignoring the error would open the sandbox to the internet while the caller
+	// believes it asked for an allow-list.
 	if v, ok := pick("allowOut", "allow_out"); ok {
-		_ = json.Unmarshal(v, &n.AllowOut)
+		if err := json.Unmarshal(v, &n.AllowOut); err != nil {
+			return fmt.Errorf("allowOut must be a list of hosts: %w", err)
+		}
 	}
 	if v, ok := pick("denyOut", "deny_out"); ok {
-		_ = json.Unmarshal(v, &n.DenyOut)
+		if err := json.Unmarshal(v, &n.DenyOut); err != nil {
+			return fmt.Errorf("denyOut must be a list of hosts: %w", err)
+		}
 	}
 	if v, ok := pick("rules"); ok {
-		_ = json.Unmarshal(v, &n.Rules)
+		if err := json.Unmarshal(v, &n.Rules); err != nil {
+			return fmt.Errorf("rules must be an object of per-method rules: %w", err)
+		}
 	}
 	if v, ok := pick("allowPublicTraffic", "allow_public_traffic"); ok {
 		var b bool
-		if err := json.Unmarshal(v, &b); err == nil {
-			n.AllowPublicTraffic = &b
+		if err := json.Unmarshal(v, &b); err != nil {
+			return fmt.Errorf("allowPublicTraffic must be a boolean: %w", err)
 		}
+		n.AllowPublicTraffic = &b
 	}
 	if v, ok := pick("maskRequestHost", "mask_request_host"); ok {
-		_ = json.Unmarshal(v, &n.MaskRequestHost)
+		if err := json.Unmarshal(v, &n.MaskRequestHost); err != nil {
+			return fmt.Errorf("maskRequestHost must be a string: %w", err)
+		}
 	}
 	return nil
 }

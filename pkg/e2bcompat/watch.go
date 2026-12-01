@@ -13,7 +13,6 @@
 package e2bcompat
 
 import (
-	"encoding/json"
 	"net/http"
 )
 
@@ -57,7 +56,10 @@ func (e *envd) fsCreateWatcher(w http.ResponseWriter, r *http.Request) {
 			Path      string `json:"path"`
 			Recursive bool   `json:"recursive"`
 		}
-		_ = json.Unmarshal(body, &req)
+		if err := decodeJSONBody(body, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		path, recursive = req.Path, req.Recursive
 	}
 	id, err := wb.CreateWatcher(sandboxOf(r), path, recursive)
@@ -79,7 +81,11 @@ func (e *envd) fsGetWatcherEvents(w http.ResponseWriter, r *http.Request) {
 		writeConnectErrStatus(w, http.StatusNotImplemented, "unimplemented", "watch not supported")
 		return
 	}
-	id := watcherIDOf(body, proto)
+	id, err := watcherIDOf(body, proto)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
 	events, err := wb.GetWatcherEvents(sandboxOf(r), id)
 	if err != nil {
 		writeConnectErr(w, err)
@@ -102,7 +108,12 @@ func (e *envd) fsRemoveWatcher(w http.ResponseWriter, r *http.Request) {
 		writeConnectErrStatus(w, http.StatusNotImplemented, "unimplemented", "watch not supported")
 		return
 	}
-	if err := wb.RemoveWatcher(sandboxOf(r), watcherIDOf(body, proto)); err != nil {
+	id, err := watcherIDOf(body, proto)
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
+	if err := wb.RemoveWatcher(sandboxOf(r), id); err != nil {
 		writeConnectErr(w, err)
 		return
 	}
@@ -110,15 +121,17 @@ func (e *envd) fsRemoveWatcher(w http.ResponseWriter, r *http.Request) {
 }
 
 // watcherIDOf pulls the watcher_id (field 1) out of a request.
-func watcherIDOf(body []byte, proto bool) string {
+func watcherIDOf(body []byte, proto bool) (string, error) {
 	if proto {
-		return decodeStringField(body, 1)
+		return decodeStringField(body, 1), nil
 	}
 	var req struct {
 		WatcherID string `json:"watcherId"`
 	}
-	_ = json.Unmarshal(body, &req)
-	return req.WatcherID
+	if err := decodeJSONBody(body, &req); err != nil {
+		return "", err
+	}
+	return req.WatcherID, nil
 }
 
 // watcherEventsJSON shapes events into the proto3-JSON GetWatcherEventsResponse.

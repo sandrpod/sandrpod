@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ---
 
+## [Unreleased]
+
+### Fixed
+
+- **The E2B surface decodes requests instead of guessing at them.** A review of
+  `pkg/e2bcompat` turned up several places where a malformed or unlucky request
+  was silently turned into a different one:
+
+  - `ProcessConfig.envs` (field 3) was missing from the protobuf decoder, so a
+    binary-protobuf client — the SDK's streaming calls — ran commands without
+    the environment it asked for. `commands.run(envs=…)` and `pty.create(envs=…)`
+    were affected; JSON clients were not.
+  - `E2BNetwork.UnmarshalJSON` ignored per-field type errors. An `allowOut` sent
+    as a string parsed as an empty list, which downstream means "no
+    restriction" — the sandbox came up with open egress while the caller
+    believed it had an allow-list. A wrong type is now a 400.
+  - The body readers (`readUnary`, process Start/Connect) discarded their errors,
+    so a body over the size limit was decoded from a truncated buffer instead of
+    answered with 413. The control plane's mutation endpoints (timeout,
+    refreshes, connect, resume, fork, snapshots, code contexts) ignored JSON
+    decode errors; they now answer 400, and `timeout` rejects zero and negative
+    values instead of passing them to the backend.
+  - `stripEnvelope` treated any body whose first five bytes looked like a frame
+    header as one, so a bare JSON message was stripped by five bytes before
+    decoding. It now requires an exact frame (flag 0/1, length equal to the
+    body) and leaves anything else alone.
+  - `writeConnectErr` used a type assertion, so a wrapped `NotFoundError`
+    answered 500; it uses `errors.As`.
+  - Sandbox hostnames are matched after folding the Host to lowercase, as DNS
+    names are case-insensitive (RFC 4343). An upper-case Host used to fall
+    through to the control plane.
+  - An empty PTY write (`{"input":{"pty":""}}`) is no longer mistaken for a
+    stdin write.
+
+  The protobuf codec had no tests at all; the new ones cover envs decoding, the
+  envelope boundary, the network type checks and the size/error paths.
+
 ## [0.13.15] - 2026-12-01
 
 ### Fixed

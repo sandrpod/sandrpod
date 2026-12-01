@@ -16,8 +16,10 @@
 package e2bcompat
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -152,7 +154,11 @@ func (e *envd) fsStat(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	path := unaryPath(body, proto, func(b []byte) string { return decodeStringField(b, 1) }, func(v *statReq) string { return v.Path })
+	path, err := unaryPath(body, proto, func(b []byte) string { return decodeStringField(b, 1) }, func(v *statReq) string { return v.Path })
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
 	entry, err := e.backend.Stat(sandboxOf(r), path)
 	if err != nil {
 		writeConnectErr(w, err)
@@ -166,7 +172,11 @@ func (e *envd) fsMakeDir(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	path := unaryPath(body, proto, func(b []byte) string { return decodeStringField(b, 1) }, func(v *makeDirReq) string { return v.Path })
+	path, err := unaryPath(body, proto, func(b []byte) string { return decodeStringField(b, 1) }, func(v *makeDirReq) string { return v.Path })
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
 	entry, err := e.backend.MakeDir(sandboxOf(r), path)
 	if err != nil {
 		writeConnectErr(w, err)
@@ -185,7 +195,10 @@ func (e *envd) fsMove(w http.ResponseWriter, r *http.Request) {
 		src, dst = decodeMoveRequest(body)
 	} else {
 		var req moveReq
-		_ = json.Unmarshal(body, &req)
+		if err := decodeJSONBody(body, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		src, dst = req.Source, req.Destination
 	}
 	entry, err := e.backend.Move(sandboxOf(r), src, dst)
@@ -207,7 +220,10 @@ func (e *envd) fsListDir(w http.ResponseWriter, r *http.Request) {
 		path, depth = decodeListDirRequest(body)
 	} else {
 		var req listDirReq
-		_ = json.Unmarshal(body, &req)
+		if err := decodeJSONBody(body, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		path, depth = req.Path, req.Depth
 	}
 	_ = depth
@@ -227,7 +243,11 @@ func (e *envd) fsRemove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	path := unaryPath(body, proto, func(b []byte) string { return decodeStringField(b, 1) }, func(v *removeReq) string { return v.Path })
+	path, err := unaryPath(body, proto, func(b []byte) string { return decodeStringField(b, 1) }, func(v *removeReq) string { return v.Path })
+	if err != nil {
+		badRequest(w, err)
+		return
+	}
 	if err := e.backend.Remove(sandboxOf(r), path); err != nil {
 		writeConnectErr(w, err)
 		return
@@ -249,7 +269,10 @@ func (e *envd) procStartBuffered(w http.ResponseWriter, r *http.Request, msg []b
 		cfg = decodeStartRequest(msg)
 	} else {
 		var req startReq
-		_ = json.Unmarshal(msg, &req)
+		if err := decodeJSONBody(msg, &req); err != nil {
+			badRequest(w, err)
+			return
+		}
 		cfg = req.Process
 	}
 	res, err := e.backend.StartProcess(sandboxOf(r), cfg)
@@ -295,19 +318,50 @@ func readUnary(w http.ResponseWriter, r *http.Request) ([]byte, bool, bool) {
 		writeConnectErrStatus(w, http.StatusMethodNotAllowed, "unimplemented", "POST required")
 		return nil, false, false
 	}
-	body, _ := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<20))
+	if err != nil {
+		writeBodyReadError(w, err)
+		return nil, false, false
+	}
 	return body, isProtoContentType(r.Header.Get("Content-Type")), true
+}
+
+// writeBodyReadError answers a failed body read in the connect error shape: an
+// over-limit body is resource_exhausted, anything else invalid_argument.
+func writeBodyReadError(w http.ResponseWriter, err error) {
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		writeConnectErrStatus(w, http.StatusRequestEntityTooLarge, "resource_exhausted", "request body too large")
+		return
+	}
+	writeConnectErrStatus(w, http.StatusBadRequest, "invalid_argument", "could not read the request body")
+}
+
+// decodeJSONBody decodes a connect request body. An empty body is accepted: a
+// unary call may legitimately carry none, and the caller's defaults apply.
+func decodeJSONBody(body []byte, v any) error {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	return json.Unmarshal(body, v)
+}
+
+// badRequest reports a malformed request in the connect error shape.
+func badRequest(w http.ResponseWriter, err error) {
+	writeConnectErrStatus(w, http.StatusBadRequest, "invalid_argument", "invalid request body: "+err.Error())
 }
 
 // unaryPath decodes a single path from either a proto message (via protoFn) or
 // a JSON message (via jsonFn on a *T).
-func unaryPath[T any](body []byte, proto bool, protoFn func([]byte) string, jsonFn func(*T) string) string {
+func unaryPath[T any](body []byte, proto bool, protoFn func([]byte) string, jsonFn func(*T) string) (string, error) {
 	if proto {
-		return protoFn(body)
+		return protoFn(body), nil
 	}
 	var v T
-	_ = json.Unmarshal(body, &v)
-	return jsonFn(&v)
+	if err := decodeJSONBody(body, &v); err != nil {
+		return "", err
+	}
+	return jsonFn(&v), nil
 }
 
 // writeUnary writes a unary connect response as binary proto or JSON.
@@ -327,9 +381,17 @@ func stripEnvelope(body []byte) []byte {
 	if len(body) < 5 {
 		return body
 	}
+	// A frame is [flag][len32][message], flag 0 (data) or 1 (end-stream), and a
+	// request carries exactly one message. Anything else — a client that sent a
+	// bare JSON message, or a body that merely happens to start with bytes that
+	// look like a length — is returned untouched: guessing here silently
+	// corrupts a valid request.
+	if flag := body[0]; flag > 1 {
+		return body
+	}
 	n := binary.BigEndian.Uint32(body[1:5])
-	if int(n) <= len(body)-5 {
-		return body[5 : 5+n]
+	if int(n) != len(body)-5 {
+		return body
 	}
 	return body[5:]
 }
@@ -475,7 +537,8 @@ func writeConnect(w http.ResponseWriter, v any) {
 // writeConnectErr maps a backend error to a connect error. A NotFoundError maps
 // to connect "not_found"; anything else to "internal".
 func writeConnectErr(w http.ResponseWriter, err error) {
-	if _, ok := err.(NotFoundError); ok {
+	var nf NotFoundError
+	if errors.As(err, &nf) {
 		writeConnectErrStatus(w, http.StatusNotFound, "not_found", err.Error())
 		return
 	}
