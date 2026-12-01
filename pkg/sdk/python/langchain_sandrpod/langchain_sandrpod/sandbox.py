@@ -38,6 +38,7 @@ import logging
 import ntpath
 import os
 import posixpath
+import urllib.parse
 import re
 
 import httpx
@@ -211,7 +212,23 @@ class SandrPodSandbox(BaseSandbox):
         self._api_token = api_token or os.environ.get("SANDRPOD_API_TOKEN")
         self._mcp_token = mcp_token or os.environ.get("SANDRPOD_MCP_TOKEN")
         self._default_timeout = default_timeout
+        self._owns_http = _http is None
         self._http = _http or self._build_http_client()
+
+    def close(self) -> None:
+        """Close the HTTP client if this sandbox created it.
+
+        A sandbox created by :class:`SandrPodClient` shares the client's pool;
+        closing it here would break every other sandbox from that client.
+        """
+        if self._owns_http:
+            self._http.close()
+
+    def __enter__(self) -> "SandrPodSandbox":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     # ------------------------------------------------------------------ #
     # Internal helpers                                                     #
@@ -254,7 +271,7 @@ class SandrPodSandbox(BaseSandbox):
             })
             tools = await client.get_tools()
         """
-        return f"{self._base_url}/api/v1/sandboxes/{self._sandbox_name}/mcp"
+        return f"{self._base_url}/api/v1/sandboxes/{self._q_name()}/mcp"
 
     def mcp_manifest_url(self) -> str:
         """URL of the bridge's introspection endpoint.
@@ -263,7 +280,7 @@ class SandrPodSandbox(BaseSandbox):
         its state and tool count. Useful for health checks before opening
         an MCP session, or for surfacing "what tools are available" in a UI.
         """
-        return f"{self._base_url}/api/v1/sandboxes/{self._sandbox_name}/mcp/manifest"
+        return f"{self._base_url}/api/v1/sandboxes/{self._q_name()}/mcp/manifest"
 
     _DEFAULT_MCP_CONFIG = "/workspace/.sandrpod/mcp.json"
 
@@ -279,7 +296,7 @@ class SandrPodSandbox(BaseSandbox):
         if self._mcp_token:
             headers["Authorization"] = f"Bearer {self._mcp_token}"
         resp = self._http.get(
-            f"/api/v1/sandboxes/{self._sandbox_name}/mcp/manifest",
+            f"/api/v1/sandboxes/{self._q_name()}/mcp/manifest",
             headers=headers,
             timeout=self._FILE_HTTP_TIMEOUT,
         )
@@ -307,7 +324,7 @@ class SandrPodSandbox(BaseSandbox):
             pass
         try:
             resp = self._http.get(
-                f"/api/v1/sandboxes/{self._sandbox_name}",
+                f"/api/v1/sandboxes/{self._q_name()}",
                 timeout=self._FILE_HTTP_TIMEOUT,
             )
             if resp.is_success and str(resp.json().get("proxy_url", "")).startswith("direct://"):
@@ -322,8 +339,13 @@ class SandrPodSandbox(BaseSandbox):
             params={"path": config_path},
             timeout=self._FILE_HTTP_TIMEOUT,
         )
-        if not resp.is_success:
+        if resp.status_code == 404:
             return {"mcpServers": {}}
+        if not resp.is_success:
+            # An auth failure, a tunnel error or a 5xx is NOT an empty config:
+            # mcp_add() writes the merged result back, so treating it as empty
+            # would wipe every server the user had configured.
+            resp.raise_for_status()
         text = resp.text.strip()
         if not text:
             return {"mcpServers": {}}
@@ -334,6 +356,14 @@ class SandrPodSandbox(BaseSandbox):
 
     def _write_mcp_config(self, config_path: str, cfg: dict) -> None:
         dir_path, filename = _split_dir_basename(config_path)
+        if dir_path:
+            # Upload treats an existing directory as "place the file here" and
+            # a missing one as "write the file at this exact path": without
+            # this the JSON became a regular file named ".sandrpod", and the
+            # directory could never be created afterwards.
+            err = self._mkdir_p(dir_path)
+            if err:
+                raise RuntimeError(f"cannot create {dir_path}: {err}")
         resp = self._http.post(
             self._toolbox_url("files/upload"),
             params={"path": dir_path},
@@ -401,13 +431,17 @@ class SandrPodSandbox(BaseSandbox):
         self._write_mcp_config(path, {**cfg, "mcpServers": servers})
         return True
 
+    def _q_name(self) -> str:
+        """The sandbox name escaped for one URL path segment."""
+        return urllib.parse.quote(self._sandbox_name, safe="")
+
     def _toolbox_url(self, sub_path: str) -> str:
         """构造通过 API Server 代理到 Toolbox 的 URL。
 
         例：sub_path="files/download" →
             "/api/v1/sandboxes/{name}/toolbox/files/download"
         """
-        return f"/api/v1/sandboxes/{self._sandbox_name}/toolbox/{sub_path.lstrip('/')}"
+        return f"/api/v1/sandboxes/{self._q_name()}/toolbox/{sub_path.lstrip('/')}"
 
     # ------------------------------------------------------------------ #
     # BaseSandbox interface — identity & execute                           #
@@ -767,16 +801,21 @@ class SandrPodSandbox(BaseSandbox):
         return WriteResult(path=file_path)
 
     def _file_exists(self, file_path: str) -> bool:
-        """通过 ``GET /files/info`` 判断目标是否存在。请求失败保守返回 False。"""
-        try:
-            resp = self._http.get(
-                self._toolbox_url("files/info"),
-                params={"path": file_path},
-                timeout=self._FILE_HTTP_TIMEOUT,
-            )
-        except httpx.RequestError:
+        """通过 ``GET /files/info`` 判断目标是否存在。
+
+        Only 404 means "absent". A permission error or a broken tunnel used to
+        return False as well, and ``delete()`` then reported "File not found"
+        for a file that may well exist. Those errors propagate.
+        """
+        resp = self._http.get(
+            self._toolbox_url("files/info"),
+            params={"path": file_path},
+            timeout=self._FILE_HTTP_TIMEOUT,
+        )
+        if resp.status_code == 404:
             return False
-        return resp.status_code == 200
+        resp.raise_for_status()
+        return True
 
     def _mkdir_p(self, dir_path: str) -> str | None:
         """通过 ``POST /files/folder`` 创建目录树（幂等）。
@@ -812,7 +851,11 @@ class SandrPodSandbox(BaseSandbox):
         """
         if not _is_valid_path(file_path):
             return DeleteResult(error=f"Invalid path: {file_path}")
-        if not self._file_exists(file_path):
+        try:
+            exists = self._file_exists(file_path)
+        except httpx.HTTPError as exc:
+            return DeleteResult(error=f"Failed to check '{file_path}': {exc}")
+        if not exists:
             return DeleteResult(error=f"File not found: '{file_path}'")
         try:
             resp = self._http.delete(
@@ -941,7 +984,7 @@ class SandrPodSandbox(BaseSandbox):
         matches: list[GrepMatch] = []
         for item in data:
             file_path = item.get("file", "")
-            if glob and not fnmatch.fnmatch(os.path.basename(file_path), glob):
+            if glob and not fnmatch.fnmatch(_split_dir_basename(file_path)[1], glob):
                 continue
             matches.append(
                 {
@@ -1000,7 +1043,10 @@ class SandrPodSandbox(BaseSandbox):
 
     def get_egress(self) -> dict[str, Any]:
         """The sandbox's egress policy (``None`` when unconfigured)."""
-        resp = self._http.get(f"/api/v1/sandboxes/{self._sandbox_name}/egress")
+        resp = self._http.get(
+            f"/api/v1/sandboxes/{self._q_name()}/egress",
+            timeout=self._FILE_HTTP_TIMEOUT,
+        )
         resp.raise_for_status()
         return resp.json().get("policy")
 
@@ -1011,14 +1057,19 @@ class SandrPodSandbox(BaseSandbox):
         back to "unconfigured".
         """
         resp = self._http.put(
-            f"/api/v1/sandboxes/{self._sandbox_name}/egress", json=policy
+            f"/api/v1/sandboxes/{self._q_name()}/egress",
+            json=policy,
+            timeout=self._FILE_HTTP_TIMEOUT,
         )
         resp.raise_for_status()
         return resp.json().get("policy")
 
     def clear_egress(self) -> None:
         """Remove the policy (not the same as setting an empty one)."""
-        resp = self._http.delete(f"/api/v1/sandboxes/{self._sandbox_name}/egress")
+        resp = self._http.delete(
+            f"/api/v1/sandboxes/{self._q_name()}/egress",
+            timeout=self._FILE_HTTP_TIMEOUT,
+        )
         resp.raise_for_status()
 
     # ------------------------------------------------------------------

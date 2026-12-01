@@ -2,6 +2,7 @@
 # CLI Main
 
 import click
+import requests
 import sys
 import os
 import json
@@ -315,9 +316,26 @@ def create(ctx, name, region, provider_type, instance_type, image, poder, ttl, c
         click.echo(f"Routing ID: {routing_id}")
         click.echo(f"Job ID:     {job_id or 'N/A'}")
         click.echo(f"Status:     {resp.get('status', 'N/A')}")
-    except Exception as e:
+    except requests.HTTPError as e:
+        status = e.response.status_code if e.response is not None else 0
+        if status == 409:
+            click.echo(f"Error: sandbox '{name}' already exists in this workspace (HTTP 409).", err=True)
+            sys.exit(1)
+        if 400 <= status < 500 and status != 408:
+            # Policy syntax, auth, quota: polling cannot fix any of these, and
+            # a same-name 409 would otherwise "find" the OLD sandbox RUNNING and
+            # report the failed create as success.
+            click.echo(f"Error: {e}", err=True)
+            sys.exit(1)
+        # 408 / 5xx: the server may still be provisioning; keep polling.
         click.echo(f"(create request did not return cleanly: {e})", err=True)
         click.echo("Provisioning may still be running server-side; polling status...")
+    except requests.RequestException as e:
+        click.echo(f"(create response did not arrive: {e})", err=True)
+        click.echo("Provisioning may still be running server-side; polling status...")
+    except Exception as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
 
     if no_wait:
         click.echo(f"Tip: run `sandrpod-cli get {routing_id}` to check state")
@@ -551,7 +569,9 @@ def execute(ctx, name, code, language, timeout):
         exit_code = result.get("exit_code", 0)
         if result.get("stdout"):
             click.echo(f"{result.get('stdout')}")
-        if exit_code != 0 and result.get("stderr"):
+        # stderr is not only errors: git and curl print progress and warnings
+        # there, and dropping it on a successful command hid them.
+        if result.get("stderr"):
             click.echo(f"Stderr: {result.get('stderr')}", err=True)
         # Exit with what the command exited with, so `execute … && next-step`
         # means what it says. Reporting 0 for a failed remote command makes
@@ -621,6 +641,14 @@ def shell(ctx, name):
                    "  pip install websocket-client   (or: pip install 'sandrpod-cli[shell]')", err=True)
         sys.exit(1)
     import threading
+
+    if sys.platform == "win32":
+        # The interactive loop needs a POSIX terminal (termios raw mode and
+        # select on stdin). Failing with a traceback helps nobody: say what
+        # works instead.
+        click.echo("Error: the interactive shell needs a POSIX terminal (macOS/Linux).\n"
+                   "  On Windows use `sandrpod-cli execute` or `session exec`.", err=True)
+        sys.exit(1)
     import termios
     import tty
 
@@ -1063,18 +1091,19 @@ def fs_upload(ctx, name, local_path, remote_path):
         with open(local_path, "rb") as f:
             content = f.read()
         size = len(content)
-        # If remote_path ends with '/', treat as directory and append filename.
-        # Otherwise use remote_path as the exact destination file path.
+        # If remote_path ends with '/', treat as a directory and append the
+        # filename. Otherwise it is the exact destination file path — including
+        # a bare "foo.txt" or "/", which used to yield an empty directory and a
+        # 400 from the bulk endpoint.
         if remote_path.endswith("/"):
             dest_dir = remote_path.rstrip("/")
-            dest_file = f"{dest_dir}/{filename}"
-            result = client.upload_files(name, [(filename, content)], dest_dir)
+            dest_file = f"{dest_dir}/{filename}" if dest_dir else f"/{filename}"
         else:
-            # remote_path is the exact file path; use its directory as upload dest
-            dest_dir = os.path.dirname(remote_path)
-            dest_filename = os.path.basename(remote_path)
-            result = client.upload_files(name, [(dest_filename, content)], dest_dir)
             dest_file = remote_path
+        result = client.upload_file(name, dest_file, content)
+        if not result.get("success", False):
+            click.echo(f"Error: upload failed: {result.get('error', 'unknown error')}", err=True)
+            sys.exit(1)
         click.echo(f"Uploaded: {local_path} → {dest_file} ({size} bytes)")
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
@@ -1183,11 +1212,20 @@ def _mcp_config_path(client, name, override):
 
 
 def _load_mcp_config(client, name, config_path):
-    """读 mcp.json → dict (缺失/空 → 空配置)"""
+    """读 mcp.json → dict (404/空 → 空配置；其他错误直接抛出)
+
+    Only "the file does not exist" means "empty config". Treating an auth
+    failure, a tunnel error or a timeout as empty made ``mcp add`` write a
+    config containing just the new server — silently wiping every server the
+    user had configured.
+    """
     try:
         raw = client.read_file(name, config_path)
-    except Exception:
-        return {"mcpServers": {}}
+    except requests.HTTPError as e:
+        status = e.response.status_code if e.response is not None else 0
+        if status == 404:
+            return {"mcpServers": {}}
+        raise
     text = raw.decode("utf-8", errors="replace").strip()
     if not text:
         return {"mcpServers": {}}
@@ -1436,6 +1474,8 @@ def session_exec(ctx, name, session_id, command):
         exit_code = result.get("exit_code", 0)
         if exit_code != 0:
             click.echo(f"Exit code: {exit_code}", err=True)
+            # Same contract as `execute`: the CLI's status is the command's.
+            sys.exit(exit_code)
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)

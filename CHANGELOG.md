@@ -35,6 +35,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Fixed
 
+- **SDKs and CLI: an MCP config that wiped itself, false successes, and
+  client-side timeouts.** From a review of `pkg/sdk` (Python CLI, LangChain SDK,
+  TypeScript SDK):
+
+  - The LangChain SDK wrote `mcp.json` without creating its parent directory
+    first, so a missing `/workspace/.sandrpod` became a *file* named
+    `.sandrpod` holding the JSON — the config was never written and the
+    directory could never be created. It creates the tree first now.
+  - Both Python libraries treated any failure to read `mcp.json` (401, 502,
+    timeout) as an empty config, and `mcp add` then wrote back a config
+    containing only the new server — silently deleting every server the user
+    had. Only 404 means "empty"; other errors propagate.
+  - The LangChain client sent the platform token only in `Authorization`, which
+    an MCP call replaces with the per-sandbox `mcp_token`: with both configured,
+    every such request lost platform auth and was answered 401. It sets
+    `X-Sandrpod-Token` too, like the CLI.
+  - `sandrpod-cli create` turned server rejections into a 15-minute wait — and a
+    same-name 409 into "is ready" (it found the *old* sandbox RUNNING). 4xx now
+    fails immediately with the server's message; only 408/5xx/network errors
+    continue polling. `fs upload` reports a failed upload instead of printing
+    "Uploaded", and uploads to an exact path (a bare filename or `/` used to
+    produce an empty directory and a 400); the parent is created server-side.
+  - Timeouts: the CLI's `execute`/`stream` HTTP deadline was exactly the
+    command's, so it aborted just as the server answered 124 — it has a buffer
+    now; the LangChain client's synchronous create allows 20 minutes; the
+    TypeScript create (which may block when an older server ignores `async`) and
+    `runCode` accept long budgets; the LangChain egress helpers no longer hang
+    forever.
+  - `sandrpod-cli stream` sends the code in a POST body instead of the query
+    string (large scripts overflowed the URL limit and the code landed in
+    access logs). All three SDKs escape names and ids in URL path segments.
+  - TypeScript: `createSandbox` polls immediately (it slept five seconds first),
+    prefers the returned `routing_id`, and rethrows 401/403 instead of polling
+    them into a timeout; the types gained `PROVISIONING`, `routing_id`, `gpu`,
+    `desktop`, `poder_id` and `denied_resolved_addresses`.
+  - `sandrpod-cli shell` says so clearly on Windows instead of a `termios`
+    traceback; `session exec` exits with the command's status; `execute` prints
+    stderr on success too. The LangChain client and sandbox can be closed (the
+    sandbox never closes a client it shares), `delete()` distinguishes "not
+    found" from a failed lookup, and `grep` matches Windows-style basenames.
+
 - **The remaining five cloud drivers: a false success, a cross-zone orphan, and
   leaked billable resources.** From the final provider review:
 

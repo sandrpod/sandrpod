@@ -2,10 +2,21 @@
 # CLI Client
 
 import io
+import os
 import re
 import urllib.parse
 import requests
 from typing import Optional, Dict, Any, List, Tuple
+
+
+def _seg(value: str) -> str:
+    """Quote one URL path/query segment.
+
+    Names are user-facing labels and ids are opaque strings; neither may be
+    spliced into a URL unescaped. "/" would address a different route, "?"/"#"
+    would truncate it, and a space yields a malformed request line.
+    """
+    return urllib.parse.quote(str(value), safe="")
 
 
 def _is_loopback(url: str) -> bool:
@@ -24,6 +35,9 @@ def _is_loopback(url: str) -> bool:
 
 class CLIClient:
     """SandrPod CLI 客户端"""
+
+    # Extra HTTP budget on top of a command's own timeout (seconds).
+    _EXEC_HTTP_BUFFER = 15
 
     # /api/v1/sandboxes/{ref} and everything below it. "execute" and "stream"
     # are endpoint names, not sandbox refs; those take ?sandbox= instead.
@@ -68,9 +82,13 @@ class CLIClient:
             self.session.headers["Authorization"] = f"Bearer {token}"
 
     def _request(self, method: str, path: str, timeout: int = None, **kwargs) -> requests.Response:
-        """发送 HTTP 请求；CLI 模式下把路径/查询里的沙箱引用换成 routing id"""
-        if self.resolve_refs:
-            path = self._rewrite_sandbox_refs(path)
+        """发送 HTTP 请求；解析（可选）并转义路径/查询里的沙箱引用。
+
+        The rewrite always runs: with resolve_refs it swaps a display name for
+        the routing id, and in both cases it percent-encodes the segment so a
+        name containing a space, "/" or "?" cannot change the route.
+        """
+        path = self._rewrite_sandbox_refs(path)
         return self._send(method, path, timeout, **kwargs)
 
     def _send(self, method: str, path: str, timeout: int = None, **kwargs) -> requests.Response:
@@ -126,7 +144,11 @@ class CLIClient:
         new_path = parts.path
         match = self._SANDBOX_PATH.match(parts.path)
         if match and match.group(1) not in self._NON_SANDBOX_REFS:
-            rid = self.sandbox_id(match.group(1))
+            # Call sites percent-encode the segment, so decode before resolving:
+            # sandbox_id("/api/v1/sandboxes/…") would otherwise quote the "%"
+            # signs a second time and look up a name nobody has.
+            ref = urllib.parse.unquote(match.group(1))
+            rid = self.sandbox_id(ref)
             new_path = (f"/api/v1/sandboxes/{urllib.parse.quote(rid, safe='')}"
                         f"{match.group(2)}")
         query = parts.query
@@ -258,7 +280,7 @@ class CLIClient:
 
     def get_job(self, job_id: str) -> Dict[str, Any]:
         """查询 Job 状态（async create 的进度/错误）"""
-        resp = self._request("GET", f"/api/v1/jobs/{job_id}")
+        resp = self._request("GET", f"/api/v1/jobs/{_seg(job_id)}")
         return resp.json()
 
     def metrics(self) -> str:
@@ -344,7 +366,16 @@ class CLIClient:
             "code": code,
             "timeout": timeout,
         }
-        resp = self._request("POST", f"/api/v1/sandboxes/execute?sandbox={name}", json=data, timeout=timeout)
+        # The HTTP deadline must outlast the command's own timeout: with both at
+        # exactly `timeout`, the client aborts with ReadTimeout just as the
+        # server answers 124, losing the output and exit code the command did
+        # produce.
+        resp = self._request(
+            "POST",
+            f"/api/v1/sandboxes/execute?sandbox={_seg(name)}",
+            json=data,
+            timeout=timeout + self._EXEC_HTTP_BUFFER,
+        )
         return resp.json()
 
     def stream_execute(
@@ -364,14 +395,19 @@ class CLIClient:
         Yields:
             dict: {"event": stdout|stderr|error|exit, "data": str}
         """
-        params = {
-            "sandbox": self.sandbox_id(name),
-            "language": language,
-            "code": code,
-            "timeout": str(timeout),
-        }
+        # POST with a JSON body. The GET form put the whole script in the query
+        # string: large scripts overflow the URL limit (414), and the code ends
+        # up in every proxy and access log on the way.
+        params = {"sandbox": self.sandbox_id(name)}
+        body = {"language": language, "code": code, "timeout": timeout}
         url = f"{self.api_url}/api/v1/sandboxes/stream"
-        with self.session.get(url, params=params, stream=True, timeout=timeout) as resp:
+        with self.session.post(
+            url,
+            params=params,
+            json=body,
+            stream=True,
+            timeout=timeout + self._EXEC_HTTP_BUFFER,
+        ) as resp:
             self._handle_error(resp)
             yield from self._iter_sse_events(resp.iter_lines(decode_unicode=True))
 
@@ -419,7 +455,7 @@ class CLIClient:
         files = {"file": (path, content.encode(), "application/octet-stream")}
         encoded_path = urllib.parse.quote(path, safe="")
         resp = self.session.post(
-            f"{self.api_url}/api/v1/sandboxes/{name}/toolbox/files/upload?path={encoded_path}",
+            f"{self.api_url}/api/v1/sandboxes/{_seg(name)}/toolbox/files/upload?path={encoded_path}",
             files=files,
             timeout=self.timeout
         )
@@ -453,9 +489,28 @@ class CLIClient:
             file_dict[fname] = (fname, io.BytesIO(fcontent), "application/octet-stream")
         encoded_path = urllib.parse.quote(path, safe="")
         resp = self.session.post(
-            f"{self.api_url}/api/v1/sandboxes/{name}/toolbox/files/bulk-upload?path={encoded_path}",
+            f"{self.api_url}/api/v1/sandboxes/{_seg(name)}/toolbox/files/bulk-upload?path={encoded_path}",
             files=file_dict,
             timeout=self.timeout
+        )
+        self._handle_error(resp)
+        return resp.json()
+
+    def upload_file(self, name: str, remote_path: str, content: bytes) -> Dict[str, Any]:
+        """Upload one file to an exact remote path.
+
+        Uses the single-file endpoint: it creates the parent directory, and a
+        path that does not exist yet is a file, not a directory. The bulk
+        endpoint needs the directory to exist and rejects an empty ``path``
+        (which is what a destination of "/" or a bare filename produced).
+        """
+        name = self.sandbox_id(name)
+        filename = os.path.basename(remote_path) or "upload"
+        encoded = urllib.parse.quote(remote_path, safe="")
+        resp = self.session.post(
+            f"{self.api_url}/api/v1/sandboxes/{_seg(name)}/toolbox/files/upload?path={encoded}",
+            files={"file": (filename, io.BytesIO(content), "application/octet-stream")},
+            timeout=self.timeout,
         )
         self._handle_error(resp)
         return resp.json()
@@ -529,12 +584,12 @@ class CLIClient:
     def restart_code_context(self, name: str, context_id: str) -> None:
         """重启上下文的内核（清空其命名空间，保留 id）。"""
         self._request(
-            "POST", f"/api/v1/sandboxes/{name}/toolbox/code-interpreter/contexts/{context_id}/restart")
+            "POST", f"/api/v1/sandboxes/{name}/toolbox/code-interpreter/contexts/{_seg(context_id)}/restart")
 
     def remove_code_context(self, name: str, context_id: str) -> None:
         """销毁一个上下文及其内核。"""
         self._request(
-            "DELETE", f"/api/v1/sandboxes/{name}/toolbox/code-interpreter/contexts/{context_id}")
+            "DELETE", f"/api/v1/sandboxes/{name}/toolbox/code-interpreter/contexts/{_seg(context_id)}")
 
     # ---- directory watch (toolbox /watch/*) ----
     def watch_create(self, name: str, path: str, recursive: bool = False) -> str:
@@ -585,7 +640,7 @@ class CLIClient:
 
     def get_poder(self, poder_id: str) -> Dict[str, Any]:
         """获取单个 Poder 信息"""
-        resp = self._request("GET", f"/api/v1/poders/{poder_id}")
+        resp = self._request("GET", f"/api/v1/poders/{_seg(poder_id)}")
         return resp.json()
 
     def delete_poder(self, poder_id: str, keep_vm: bool = False) -> None:
@@ -595,7 +650,7 @@ class CLIClient:
         对云 provider（aws/aliyun/azure/gcp），默认同时终止其底层 VM；
         keep_vm=True 时只删记录、保留 VM。
         """
-        path = f"/api/v1/poders/{poder_id}"
+        path = f"/api/v1/poders/{_seg(poder_id)}"
         if keep_vm:
             path += "?keep_vm=true"
         self._request("DELETE", path)
@@ -617,7 +672,7 @@ class CLIClient:
 
     def delete_token(self, prefix: str) -> None:
         """按显示前缀吊销一个 token（立即生效）。"""
-        self._request("DELETE", f"/api/v1/tokens/{prefix}")
+        self._request("DELETE", f"/api/v1/tokens/{_seg(prefix)}")
 
     def create_sandbox_on_poder(
         self,
@@ -646,7 +701,7 @@ class CLIClient:
             data["network"] = network
         if runtime:
             data["runtime"] = runtime
-        resp = self._request("POST", f"/api/v1/poders/{poder_id}/sandboxes", json=data)
+        resp = self._request("POST", f"/api/v1/poders/{_seg(poder_id)}/sandboxes", json=data)
         return resp.json()
 
     # ========== 出网策略 (egress) ==========
@@ -700,12 +755,12 @@ class CLIClient:
 
     def get_session(self, name: str, session_id: str) -> Dict[str, Any]:
         """获取 Session 信息"""
-        resp = self._request("GET", f"/api/v1/sandboxes/{name}/session/{session_id}")
+        resp = self._request("GET", f"/api/v1/sandboxes/{name}/session/{_seg(session_id)}")
         return resp.json()
 
     def delete_session(self, name: str, session_id: str) -> None:
         """删除 Session"""
-        self._request("DELETE", f"/api/v1/sandboxes/{name}/session/{session_id}")
+        self._request("DELETE", f"/api/v1/sandboxes/{name}/session/{_seg(session_id)}")
 
     def execute_in_session(self, name: str, session_id: str, command: str) -> Dict[str, Any]:
         """
@@ -720,7 +775,7 @@ class CLIClient:
             ExecuteResponse (cmd_id, output, exit_code)
         """
         data = {"command": command}
-        resp = self._request("POST", f"/api/v1/sandboxes/{name}/session/{session_id}/exec", json=data)
+        resp = self._request("POST", f"/api/v1/sandboxes/{name}/session/{_seg(session_id)}/exec", json=data)
         return resp.json()
 
     def close(self):

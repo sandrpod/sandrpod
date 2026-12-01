@@ -14,6 +14,8 @@ export type SandboxState =
 export interface Sandbox {
   id: string;
   name: string;
+  /** Immutable global key; every operational call should use it. */
+  routing_id?: string;
   region: string;
   provider_type?: string;
   instance_type?: string;
@@ -24,6 +26,10 @@ export interface Sandbox {
   os?: string;
   os_version?: string;
   runtime?: "runc" | "gvisor" | "";
+  /** GPU count the sandbox reserved (0 = none). */
+  gpu?: number;
+  /** True when the sandbox image is a desktop (KasmVNC/noVNC) image. */
+  desktop?: boolean;
   created_at: string;
   last_activity?: string;
 }
@@ -37,6 +43,8 @@ export interface EgressPolicy {
   allowed_domains?: string[];
   denied_domains?: string[];
   denied_domain_reasons?: Record<string, string>;
+  /** Addresses the server resolved a denied domain to, when it reports them. */
+  denied_resolved_addresses?: string[];
   /** When true, anything not explicitly allowed is refused (the default). */
   strict_allowlist?: boolean;
 }
@@ -58,12 +66,18 @@ export interface CreateSandboxOptions {
   network?: EgressPolicy;
   /** "runc" (default) or "gvisor"; requires a worker with runsc registered. */
   runtime?: "runc" | "gvisor";
+  /** GPUs to attach; placement requires a worker that advertises the capability. */
+  gpu?: number;
+  /** Pin the create to one worker (skips the scheduler). */
+  poderId?: string;
+  /** Mark the sandbox as a desktop image. */
+  desktop?: boolean;
 }
 
 export interface Job {
   id: string;
   type: string;
-  status: "PENDING" | "IN_PROGRESS" | "COMPLETED" | "FAILED";
+  status: "PENDING" | "IN_PROGRESS" | "PROVISIONING" | "COMPLETED" | "FAILED";
   sandbox_name: string;
   error_message?: string;
   owner?: string;
@@ -182,7 +196,13 @@ export class SandrPodClient {
     timeoutMs?: number,
   ): Promise<T> {
     const headers: Record<string, string> = {};
-    if (this.token) headers["Authorization"] = `Bearer ${this.token}`;
+    if (this.token) {
+      // Two-tier auth (docs/MCP_AUTH_HEADER_CONFLICT_FIX.md): the platform
+      // credential rides X-Sandrpod-Token so Authorization stays free for a
+      // per-sandbox mcp token. Authorization is kept for older servers.
+      headers["X-Sandrpod-Token"] = this.token;
+      headers["Authorization"] = `Bearer ${this.token}`;
+    }
     if (body !== undefined) headers["Content-Type"] = "application/json";
 
     const controller = new AbortController();
@@ -247,22 +267,35 @@ export class SandrPodClient {
     if (opts.memoryMB) body["memory_mb"] = opts.memoryMB;
     if (opts.network !== undefined) body["network"] = opts.network;
     if (opts.runtime) body["runtime"] = opts.runtime;
+    if (opts.gpu) body["gpu"] = opts.gpu;
+    if (opts.poderId) body["poder_id"] = opts.poderId;
+    if (opts.desktop) body["desktop"] = true;
     if (opts.async ?? waitUntilRunning) body["async"] = true;
 
+    // An older server ignores `async` and blocks until the sandbox is up — for
+    // a cloud VM that is minutes, far past the default 30s request timeout.
     const resp = await this.request<{ job_id?: string; status?: string; sandbox: Sandbox }>(
       "POST",
       "/api/v1/sandboxes",
       body,
+      waitUntilRunning ? Math.max(this.timeoutMs, 20 * 60_000) : undefined,
     );
     if (!waitUntilRunning) return resp;
 
+    const ref = resp.sandbox?.routing_id ?? resp.sandbox?.name ?? name;
     const deadline = Date.now() + pollTimeoutMs;
     while (Date.now() < deadline) {
-      await sleep(5000);
       let sb: Sandbox | undefined;
       try {
-        sb = await this.getSandbox(name);
-      } catch {
+        sb = await this.getSandbox(ref);
+      } catch (err) {
+        // An early 404 is normal (the record may appear a moment later), but a
+        // 401/403 will not fix itself: polling it into a 15-minute "timeout"
+        // misreports an auth problem as a slow sandbox.
+        if (err instanceof SandrPodError && (err.status === 401 || err.status === 403)) {
+          throw err;
+        }
+        await sleep(2000);
         continue;
       }
       if (sb.state === "RUNNING") return { ...resp, sandbox: sb };
@@ -275,8 +308,9 @@ export class SandrPodClient {
             /* ignore */
           }
         }
-        throw new Error(`sandbox ${name} entered ERROR state${msg ? ": " + msg : ""}`);
+        throw new Error(`sandbox ${ref} entered ERROR state${msg ? ": " + msg : ""}`);
       }
+      await sleep(2000);
     }
     throw new Error(`timed out waiting for sandbox ${name} to reach RUNNING`);
   }
@@ -339,13 +373,21 @@ export class SandrPodClient {
    * Run code in a stateful kernel. Variables persist across calls that share
    * the same `contextId` (Jupyter-style), unlike {@link execute}.
    */
-  async runCode(name: string, code: string, contextId?: string): Promise<CodeResult> {
+  async runCode(
+    name: string,
+    code: string,
+    contextId?: string,
+    timeoutMs?: number,
+  ): Promise<CodeResult> {
     const body: Record<string, unknown> = { code };
     if (contextId) body.context_id = contextId;
+    // A kernel call (a DataFrame build, a slow import) can outlive the default
+    // 30s request timeout; callers with a long cell pass their own budget.
     return this.request<CodeResult>(
       "POST",
       this.toolboxPath(name, "code-interpreter/execute"),
       body,
+      timeoutMs,
     );
   }
 
