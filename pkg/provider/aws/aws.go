@@ -35,10 +35,13 @@ type AWSProvider struct {
 	// iamInstanceProfile is attached to launched instances so they become
 	// SSM-managed (required for ExecuteCommand). Empty disables it.
 	iamInstanceProfile string
-	ec2Client          *ec2.Client
-	ssmClient          *ssm.Client
-	mu                 sync.RWMutex
-	vms                map[string]*provider.VMInfo
+	// creds is the resolved credential chain, kept so registration can check
+	// that one exists before advertising the provider.
+	creds     aws.CredentialsProvider
+	ec2Client *ec2.Client
+	ssmClient *ssm.Client
+	mu        sync.RWMutex
+	vms       map[string]*provider.VMInfo
 }
 
 // Config AWS configuration
@@ -78,6 +81,7 @@ func NewAWSProvider(cfg *Config) (*AWSProvider, error) {
 		accessKey:          cfg.AccessKey,
 		secretKey:          cfg.SecretKey,
 		iamInstanceProfile: cfg.IAMInstanceProfile,
+		creds:              awsCfg.Credentials,
 		ec2Client:          ec2.NewFromConfig(awsCfg),
 		ssmClient:          ssm.NewFromConfig(awsCfg),
 		vms:                make(map[string]*provider.VMInfo),
@@ -124,7 +128,10 @@ func mapEC2ToVMInfo(instance types.Instance, region string) *provider.VMInfo {
 		privateIP = *instance.PrivateIpAddress
 	}
 
-	state := string(instance.State.Name)
+	state := ""
+	if instance.State != nil {
+		state = string(instance.State.Name)
+	}
 
 	name := ""
 	for _, tag := range instance.Tags {
@@ -140,7 +147,7 @@ func mapEC2ToVMInfo(instance types.Instance, region string) *provider.VMInfo {
 	}
 
 	return &provider.VMInfo{
-		ID:           *instance.InstanceId,
+		ID:           aws.ToString(instance.InstanceId),
 		Name:         name,
 		Region:       region,
 		InstanceType: string(instance.InstanceType),
@@ -172,14 +179,7 @@ func (p *AWSProvider) CreateVM(ctx context.Context, req *provider.CreateVMReques
 		imageID = resolved
 	}
 
-	// Build tag list
-	tags := []types.Tag{
-		{Key: aws.String("sandrpod"), Value: aws.String("true")},
-		{Key: aws.String("Name"), Value: aws.String(req.Name)},
-	}
-	for k, v := range req.Tags {
-		tags = append(tags, types.Tag{Key: aws.String(k), Value: aws.String(v)})
-	}
+	tags := ec2Tags(req.Name, req.Tags)
 
 	// Launch EC2 instance
 	input := &ec2.RunInstancesInput{
@@ -289,11 +289,12 @@ func (p *AWSProvider) CreateVM(ctx context.Context, req *provider.CreateVMReques
 	// own health budget on before an orphan cleanup: say what happened while the
 	// caller still has the request in hand.
 	if waitErr != nil && (!haveDesc || vmInfo.State != provider.VMStateRunning) {
-		return vmInfo, fmt.Errorf("instance %s created but not running (state %v): %w", instanceID, vmInfo.State, waitErr)
+		return vmInfo, fmt.Errorf("instance %s created but not running (state %v): %w (%s)",
+			instanceID, vmInfo.State, waitErr, p.terminateAfterFailedCreate(instanceID))
 	}
 	if haveDesc && vmInfo.State != provider.VMStateRunning {
-		return vmInfo, fmt.Errorf("instance %s is %v rather than running — check the AMI/instance-type pairing and the subnet's capacity",
-			instanceID, vmInfo.State)
+		return vmInfo, fmt.Errorf("instance %s is %v rather than running — check the AMI/instance-type pairing and the subnet's capacity (%s)",
+			instanceID, vmInfo.State, p.terminateAfterFailedCreate(instanceID))
 	}
 
 	p.mu.Lock()
@@ -353,6 +354,13 @@ func (p *AWSProvider) ListVMs(ctx context.Context) ([]*provider.VMInfo, error) {
 		resp, err := p.ec2Client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
 			Filters: []types.Filter{
 				{Name: aws.String("tag:sandrpod"), Values: []string{"true"}},
+				// DescribeInstances keeps terminated instances for about an hour.
+				// Listing them made the cloud sweep report every machine that
+				// had just been destroyed normally as an orphan, and "release"
+				// it again.
+				{Name: aws.String("instance-state-name"), Values: []string{
+					"pending", "running", "shutting-down", "stopping", "stopped",
+				}},
 			},
 			NextToken: nextToken,
 		})
@@ -707,6 +715,25 @@ func newClientToken() string {
 	return "sandrpod-" + hex.EncodeToString(b[:])
 }
 
+// ec2Tags builds the launch tags. The request's tags cannot redefine the two
+// this provider owns: a duplicate tag key makes RunInstances reject the whole
+// request, and both keys are load-bearing (ownership and the human name).
+func ec2Tags(name string, extra map[string]string) []types.Tag {
+	tags := []types.Tag{
+		{Key: aws.String("sandrpod"), Value: aws.String("true")},
+		{Key: aws.String("Name"), Value: aws.String(name)},
+	}
+	reserved := map[string]bool{"sandrpod": true, "Name": true}
+	for k, v := range extra {
+		if k == "" || reserved[k] {
+			continue
+		}
+		reserved[k] = true
+		tags = append(tags, types.Tag{Key: aws.String(k), Value: aws.String(v)})
+	}
+	return tags
+}
+
 // applyLaunchOptions sets what the launch itself should carry: spot capacity when
 // asked for, and IMDSv2-only metadata.
 //
@@ -763,4 +790,18 @@ func tagSpecifications(tags []types.Tag) []types.TagSpecification {
 		{ResourceType: types.ResourceTypeInstance, Tags: tags},
 		{ResourceType: types.ResourceTypeVolume, Tags: tags},
 	}
+}
+
+// terminateAfterFailedCreate gives back an instance whose create failed after
+// RunInstances. It uses its own context: the caller's is usually already
+// cancelled (that is why the create failed), and cleanup that inherits a dead
+// context fails exactly when it is needed.
+func (p *AWSProvider) terminateAfterFailedCreate(vmID string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := p.DeleteVM(ctx, vmID); err != nil {
+		log.Printf("[aws] failed create: terminate %s: %v", vmID, err)
+		return fmt.Sprintf("VM %s left running, terminate it by hand", vmID)
+	}
+	return fmt.Sprintf("VM %s terminated", vmID)
 }

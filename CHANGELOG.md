@@ -10,6 +10,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Security
 
+- **Cloud providers: a cross-region create produced an unreachable, undeletable
+  VM.** From a review of `pkg/provider` (common layer, AWS, Aliyun, Tencent):
+  the Aliyun client is bound to `ALIYUN_REGION`, but `CreateVM` honoured the
+  request's region while every other call (describe, delete, execute, list)
+  used the configured one — so a create naming another region launched a real,
+  billable ECS instance that health checks, the tunnel and even orphan cleanup
+  could not find, and the cloud sweep never listed. It is refused like the AWS
+  and Tencent drivers do, and an empty request region falls back to the
+  configured one instead of being sent as an empty `RegionId`.
 - **Tray settings page: stored XSS, and every remove button broken.** From a
   review of `cmd/sandrpod-tray` and `pkg/audit`: the rule and command-policy
   rows spliced their value into an HTML attribute with `%q` — the Go quotes
@@ -25,6 +34,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
   Both are set empty now, last.
 
 ### Fixed
+
+- **Cloud providers: orphan billing, missed failures, and zombie alerts.** From
+  the same provider review:
+
+  - AWS and Tencent returned an error from `CreateVM` after launching an
+    instance whose wait timed out, and the scheduler discarded the ID — a
+    billable orphan. Both now terminate it before returning (with an
+    independent context), the scheduler keeps the ID and does a last-resort
+    cleanup for any provider that returns one with an error, and the Aliyun /
+    Tencent instance polls wait for **Running and** the public IP when one was
+    requested (returning on Running alone made the scheduler destroy a machine
+    whose address was a few seconds late).
+  - Aliyun `ExecuteCommand` swallowed every `DescribeInvocationResults` error
+    until the deadline and then reported a timeout; only "not visible yet" is
+    retried now. A `Failed` invocation with exit code 0 (a bootstrap script
+    that never produced one) is reported as a failure instead of success.
+  - AWS `ListVMs` no longer lists `terminated` instances (EC2 keeps them for
+    about an hour), which made the cloud sweep re-report every normally
+    destroyed VM as an orphan.
+  - Aliyun and Tencent `CreateVM` now send a `ClientToken`, so an SDK transport
+    retry cannot launch a second instance; both treat a delete of an
+    already-gone instance as success.
+  - AWS registers only when a credential actually resolves: the default chain
+    resolves lazily, so a deployment with no AWS access still advertised the
+    provider and failed every sweep with an auth error.
+  - Tencent `GetDefaultImage` filters to x86_64 and excludes GPU/CUDA variants
+    (the newest Ubuntu image could be an ARM or CUDA build, which RunInstances
+    rejects on a plain instance type); `tatExecTimeout` now outlives the
+    command's own 15-minute budget; `isAgentNotReady` uses `errors.As`; and the
+    zone error names `TENCENTCLOUD_ZONE`, the variable that exists.
+  - Aliyun and Tencent `Cleanup` are opt-in like AWS's (`SANDRPOD_ALIYUN_ALLOW_CLEANUP`
+    / `SANDRPOD_TENCENT_ALLOW_CLEANUP`): they destroy every tenant's instances
+    in the region and had no guard at all.
+  - All three drivers deduplicate tag keys: a caller tag redefining `sandrpod`
+    / `Name` made the create fail with a duplicate-key error. Aliyun
+    `ListInstanceTypes` pages through the catalog and reports GPU count/type;
+    `GetDefaultImage` lost dead code in its ranking.
+  - Minor: Aliyun `ListVMs` checks cancellation between pages, AWS mapping is
+    nil-safe, and `sshexec` strips CR/LF from cloud-init keys and dials SSH
+    under the caller's context.
 
 - **Tray and audit: stale rules overwritten, uploads wedged, rotations lost.**
   From the same review:

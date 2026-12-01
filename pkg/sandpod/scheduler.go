@@ -212,6 +212,13 @@ func (s *Scheduler) ScheduleSandboxCreation(ctx context.Context, req *CreateSand
 	// 3. Create VM via provider
 	vm, err := s.createVMWithProvider(ctx, providerType, req)
 	if err != nil {
+		// Last-resort cleanup. Each provider tries to terminate an instance
+		// whose create failed after launch, but a provider that could not (its
+		// own cleanup timed out, or it returned before implementing that) must
+		// not leave a billable orphan: the ID came back with the error.
+		if vm != nil && vm.ID != "" {
+			return nil, fmt.Errorf("failed to create VM: %w (%s)", err, s.terminateOrphanVM(providerType, vm.ID))
+		}
 		return nil, fmt.Errorf("failed to create VM: %w", err)
 	}
 
@@ -317,7 +324,10 @@ func (s *Scheduler) createVMWithProvider(ctx context.Context, providerType strin
 
 	vm, err := p.CreateVM(ctx, createReq)
 	if err != nil {
-		return nil, err
+		// A provider that launched an instance and then failed should have
+		// given it back itself, but the ID is the only thing that can find it
+		// again: hand it to the caller rather than dropping it here.
+		return vm, err
 	}
 	// The worker this VM will run dials in with the platform token, which has no
 	// tenant. Remember who asked, so registration can scope it.

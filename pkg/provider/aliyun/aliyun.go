@@ -5,9 +5,14 @@ package aliyun
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,6 +70,31 @@ func instanceIDsJSON(id string) string {
 		return `[]`
 	}
 	return string(b)
+}
+
+// checkRegion refuses a request whose region is not the one this provider's
+// clients are bound to. Every other call (describe, delete, execute, list)
+// defaults to the client's region, so an instance created somewhere else was
+// invisible to all of them — it could not be health-checked, connected to, or
+// even terminated, and the cloud sweep never saw it.
+func (p *AliyunProvider) checkRegion(region string) error {
+	if region == "" || p.region == "" || region == p.region {
+		return nil
+	}
+	return fmt.Errorf("provider \"aliyun\" is configured for region %q but the request names %q: "+
+		"one provider instance serves one region (set ALIYUN_REGION, or run another control plane per region)",
+		p.region, region)
+}
+
+// newClientToken makes RunInstances idempotent for the SDK's own transport
+// retries: a request that succeeded but whose response was lost would
+// otherwise come back as a second, billable instance.
+func newClientToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("sandrpod-%d", time.Now().UnixNano())
+	}
+	return "sandrpod-" + hex.EncodeToString(b[:])
 }
 
 func (p *AliyunProvider) Name() string {
@@ -134,11 +164,19 @@ const (
 
 // CreateVM creates an ECS instance on Alibaba Cloud.
 func (p *AliyunProvider) CreateVM(ctx context.Context, req *provider.CreateVMRequest) (*provider.VMInfo, error) {
+	if err := p.checkRegion(req.Region); err != nil {
+		return nil, err
+	}
+	region := req.Region
+	if region == "" {
+		region = p.region
+	}
+
 	// Resolve image ID. Fail loudly rather than silently falling back to a
 	// hard-coded, region-specific image ID that may not exist or be stale.
 	imageID := req.ImageID
 	if imageID == "" {
-		resolved, err := p.GetDefaultImage(ctx, req.Region)
+		resolved, err := p.GetDefaultImage(ctx, region)
 		if err != nil {
 			return nil, fmt.Errorf("no image specified and default image lookup failed: %w", err)
 		}
@@ -150,17 +188,13 @@ func (p *AliyunProvider) CreateVM(ctx context.Context, req *provider.CreateVMReq
 	// StartInstance races its initialization (IncorrectInstanceStatus), so we
 	// mirror the AWS provider's RunInstances flow here.
 	runReq := ecs.CreateRunInstancesRequest()
-	runReq.RegionId = req.Region
+	runReq.RegionId = region
 	runReq.ImageId = imageID
 	runReq.InstanceType = req.InstanceType
 	runReq.InstanceName = req.Name
 	runReq.Amount = requests.NewInteger(1)
 
-	// Tag instances so ListVMs and Cleanup can find them.
-	tags := []ecs.RunInstancesTag{{Key: "sandrpod", Value: "true"}}
-	for k, v := range req.Tags {
-		tags = append(tags, ecs.RunInstancesTag{Key: k, Value: v})
-	}
+	tags := runInstanceTags(req.Tags)
 	runReq.Tag = &tags
 
 	// Security group
@@ -181,6 +215,9 @@ func (p *AliyunProvider) CreateVM(ctx context.Context, req *provider.CreateVMReq
 	}
 
 	applySpot(req, runReq)
+
+	// Idempotency for the SDK's transport retries (see newClientToken).
+	runReq.ClientToken = newClientToken()
 
 	// Disk configuration
 	if req.DiskConfig != nil && req.DiskConfig.SizeGiB > 0 {
@@ -203,7 +240,7 @@ func (p *AliyunProvider) CreateVM(ctx context.Context, req *provider.CreateVMReq
 	vmInfo := &provider.VMInfo{
 		ID:           instanceID,
 		Name:         req.Name,
-		Region:       req.Region,
+		Region:       region,
 		InstanceType: req.InstanceType,
 		State:        provider.VMStatePending,
 	}
@@ -212,7 +249,8 @@ func (p *AliyunProvider) CreateVM(ctx context.Context, req *provider.CreateVMReq
 	// public IP assigned, or the bounded timeout/context expires. The
 	// scheduler uses vm.PublicIP to bootstrap Poder over SSH, so returning
 	// before the IP is assigned would leave it with nothing to connect to.
-	if vm, ok := p.pollForRunningVM(ctx, instanceID); ok {
+	needPublicIP := req.NetworkConfig == nil || req.NetworkConfig.PublicIP
+	if vm, ok := p.pollForRunningVM(ctx, instanceID, needPublicIP); ok {
 		vmInfo = vm
 		if vmInfo.Name == "" {
 			vmInfo.Name = req.Name
@@ -226,12 +264,28 @@ func (p *AliyunProvider) CreateVM(ctx context.Context, req *provider.CreateVMReq
 	return vmInfo, nil
 }
 
+// runInstanceTags builds the launch tags. A duplicate key in the request's tags
+// makes the API reject the create, so the ownership tag cannot be redefined.
+func runInstanceTags(extra map[string]string) []ecs.RunInstancesTag {
+	tags := []ecs.RunInstancesTag{{Key: "sandrpod", Value: "true"}}
+	for k, v := range extra {
+		if k == "" || k == "sandrpod" {
+			continue
+		}
+		tags = append(tags, ecs.RunInstancesTag{Key: k, Value: v})
+	}
+	return tags
+}
+
 // pollForRunningVM polls DescribeInstances for up to createVMIPPollTimeout,
-// returning the most recently observed VMInfo once the instance is Running
-// or has a public IP, whichever comes first. The bool return reports whether
-// at least one successful describe call was made (so callers can fall back
-// to a baseline VMInfo on total failure).
-func (p *AliyunProvider) pollForRunningVM(ctx context.Context, instanceID string) (*provider.VMInfo, bool) {
+// returning the most recently observed VMInfo once the instance is Running and,
+// when the create asked for one, has a public IP. Requiring both matters: the
+// state can flip to Running a few seconds before the address appears, and
+// returning then handed the scheduler an empty PublicIP that it treats as a
+// failed create and destroys the machine over. The bool return reports whether
+// a successful describe was ever made (so callers can fall back to a baseline
+// VMInfo).
+func (p *AliyunProvider) pollForRunningVM(ctx context.Context, instanceID string, needPublicIP bool) (*provider.VMInfo, bool) {
 	pollCtx, cancel := context.WithTimeout(ctx, createVMIPPollTimeout)
 	defer cancel()
 
@@ -245,7 +299,7 @@ func (p *AliyunProvider) pollForRunningVM(ctx context.Context, instanceID string
 		if resp, err := p.ecsClient.DescribeInstances(req); err == nil && len(resp.Instances.Instance) > 0 {
 			vm := mapEcsInstanceToVM(resp.Instances.Instance[0])
 			lastSeen = vm
-			if vm.PublicIP != "" || vm.State == provider.VMStateRunning {
+			if vm.State == provider.VMStateRunning && (!needPublicIP || vm.PublicIP != "") {
 				return vm, true
 			}
 		}
@@ -261,6 +315,7 @@ func (p *AliyunProvider) pollForRunningVM(ctx context.Context, instanceID string
 // DeleteVM terminates and removes the specified ECS instance.
 func (p *AliyunProvider) DeleteVM(ctx context.Context, vmID string) error {
 	req := ecs.CreateDeleteInstanceRequest()
+	req.RegionId = p.region
 	req.InstanceId = vmID
 	req.Force = "true" // Force delete even if running
 
@@ -272,7 +327,10 @@ func (p *AliyunProvider) DeleteVM(ctx context.Context, vmID string) error {
 	deadline := time.Now().Add(90 * time.Second)
 	var lastErr error
 	for {
-		if _, err := p.ecsClient.DeleteInstance(req); err == nil {
+		if _, err := p.ecsClient.DeleteInstance(req); err == nil || isNotFound(err) {
+			// Already gone is the outcome the caller wanted; reporting it as a
+			// failure made orphan cleanup say "terminate it by hand" about a
+			// machine that no longer exists.
 			lastErr = nil
 			break
 		} else {
@@ -295,7 +353,7 @@ func (p *AliyunProvider) DeleteVM(ctx context.Context, vmID string) error {
 		stop.ForceStop = "true"
 		if _, serr := p.ecsClient.StopInstance(stop); serr == nil {
 			for i := 0; i < 6; i++ {
-				if _, err := p.ecsClient.DeleteInstance(req); err == nil {
+				if _, err := p.ecsClient.DeleteInstance(req); err == nil || isNotFound(err) {
 					lastErr = nil
 					break
 				}
@@ -340,6 +398,7 @@ func (p *AliyunProvider) GetVM(ctx context.Context, vmID string) (*provider.VMIn
 	// return the stale Pending snapshot recorded at create time, so health
 	// checks (VMReady) would never succeed.
 	req := ecs.CreateDescribeInstancesRequest()
+	req.RegionId = p.region
 	req.InstanceIds = instanceIDsJSON(vmID)
 
 	resp, err := p.ecsClient.DescribeInstances(req)
@@ -364,6 +423,9 @@ func (p *AliyunProvider) ListVMs(ctx context.Context) ([]*provider.VMInfo, error
 	pageNumber := 1
 	const pageSize = 100
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		req := ecs.CreateDescribeInstancesRequest()
 		req.RegionId = p.region
 		req.PageNumber = requests.NewInteger(pageNumber)
@@ -503,9 +565,14 @@ func (p *AliyunProvider) ExecuteCommand(ctx context.Context, vmID, command strin
 
 		outputResp, err := p.ecsClient.DescribeInvocationResults(outputReq)
 		if err != nil {
-			// The invocation may not be registered for a moment right after
-			// RunCommand; keep polling until the deadline.
-			continue
+			// Only "not visible yet" is worth polling through. Every other
+			// error (auth, throttling, wrong region) used to be swallowed until
+			// the deadline and then reported as a timeout, which points the
+			// reader at the command instead of the API.
+			if isInvocationNotReady(err) {
+				continue
+			}
+			return nil, fmt.Errorf("describe invocation %s on %s: %w", invokeID, vmID, err)
 		}
 		if outputResp == nil || len(outputResp.Invocation.InvocationResults.InvocationResult) == 0 {
 			continue
@@ -522,13 +589,23 @@ func (p *AliyunProvider) ExecuteCommand(ctx context.Context, vmID, command strin
 				decodeCloudAssistOutput(result.Output))
 		}
 
+		exitCode := int(result.ExitCode)
+		// A "Failed" invocation with no process exit code (a bootstrap script
+		// that never started a process) reads as 0 otherwise, and the caller
+		// treats that as success and marches on to "docker: command not found".
+		if result.InvocationStatus == "Failed" && exitCode == 0 {
+			exitCode = 1
+		}
 		stderr := result.ErrorInfo
+		if stderr == "" && exitCode != 0 {
+			stderr = decodeCloudAssistOutput(result.Output)
+		}
 		return &provider.CommandResult{
 			// Cloud Assistant returns the command's output base64-encoded. Passing
 			// it through untouched means every diagnostic from a VM is unreadable
 			// exactly when it matters — after the VM has already been terminated.
 			Output:     decodeCloudAssistOutput(result.Output),
-			ExitCode:   int(result.ExitCode),
+			ExitCode:   exitCode,
 			Stderr:     stderr,
 			ExecutedAt: time.Now(),
 		}, nil
@@ -538,10 +615,34 @@ func (p *AliyunProvider) ExecuteCommand(ctx context.Context, vmID, command strin
 // isCloudAssistNotReady reports whether err is an Alibaba Cloud API error
 // indicating the target instance's CloudAssist agent isn't ready yet.
 func isCloudAssistNotReady(err error) bool {
-	if apiErr, ok := err.(aliyunerrors.Error); ok {
-		return cloudAssistNotReadyErrorCodes[apiErr.ErrorCode()]
+	var apiErr aliyunerrors.Error
+	if !errors.As(err, &apiErr) {
+		return false
 	}
-	return false
+	return cloudAssistNotReadyErrorCodes[apiErr.ErrorCode()]
+}
+
+// isNotFound reports the "this instance does not exist" refusal, which is the
+// success outcome of a delete.
+func isNotFound(err error) bool {
+	var apiErr aliyunerrors.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	code := apiErr.ErrorCode()
+	return strings.Contains(code, "NotFound") || strings.Contains(code, "NotExist")
+}
+
+// isInvocationNotReady reports the transient "the invocation is not visible
+// yet" error, which is worth polling through right after RunCommand.
+func isInvocationNotReady(err error) bool {
+	var apiErr aliyunerrors.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	code := apiErr.ErrorCode()
+	return strings.Contains(code, "NotFound") || strings.Contains(code, "NotExist") ||
+		strings.Contains(code, "InvalidInvokeId")
 }
 
 // WaitUntilRunning blocks until the VM reaches the Running state or the timeout expires.
@@ -610,23 +711,39 @@ func (p *AliyunProvider) ListRegions(ctx context.Context) ([]string, error) {
 
 // ListInstanceTypes returns all available ECS instance types for the given region.
 func (p *AliyunProvider) ListInstanceTypes(ctx context.Context, region string) ([]*provider.InstanceType, error) {
-	req := ecs.CreateDescribeInstanceTypesRequest()
-
-	resp, err := p.ecsClient.DescribeInstanceTypes(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to describe instance types: %w", err)
+	if region == "" {
+		region = p.region
 	}
+	req := ecs.CreateDescribeInstanceTypesRequest()
+	req.RegionId = region
+	req.MaxResults = requests.NewInteger(100)
 
-	types := make([]*provider.InstanceType, 0, len(resp.InstanceTypes.InstanceType))
-	for _, it := range resp.InstanceTypes.InstanceType {
-		types = append(types, &provider.InstanceType{
-			Name:      it.InstanceTypeId,
-			CPU:       float64(it.CpuCoreCount),
-			MemoryGiB: it.MemorySize,
-			DiskGiB:   0,
-			GPU:       0,
-			GPUType:   "",
-		})
+	// Aliyun has hundreds of instance types; the API pages them, and taking
+	// only the first page silently hid most of the catalog (including every GPU
+	// family past page one).
+	types := make([]*provider.InstanceType, 0, 128)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		resp, err := p.ecsClient.DescribeInstanceTypes(req)
+		if err != nil {
+			return nil, fmt.Errorf("failed to describe instance types: %w", err)
+		}
+		for _, it := range resp.InstanceTypes.InstanceType {
+			types = append(types, &provider.InstanceType{
+				Name:      it.InstanceTypeId,
+				CPU:       float64(it.CpuCoreCount),
+				MemoryGiB: it.MemorySize,
+				DiskGiB:   0,
+				GPU:       it.GPUAmount,
+				GPUType:   it.GPUSpec,
+			})
+		}
+		if resp.NextToken == "" {
+			break
+		}
+		req.NextToken = resp.NextToken
 	}
 
 	return types, nil
@@ -699,8 +816,6 @@ func (p *AliyunProvider) GetDefaultImage(ctx context.Context, region string) (st
 		if better {
 			if strings.Contains(img.OSName, "Ubuntu") {
 				ubuntuNewest = img.CreationTime
-			} else if newest == nil {
-				newest = &resp.Images.Image[i]
 			}
 			newest = &resp.Images.Image[i]
 		}
@@ -716,17 +831,29 @@ func (p *AliyunProvider) GetDefaultImage(ctx context.Context, region string) (st
 	return newest.ImageId, nil
 }
 
-// Cleanup removes all SandrPod-managed VMs.
+// Cleanup removes all SandrPod-managed VMs in this provider's region.
+//
+// It has no caller in the server, but an embedding build can reach it, and what
+// it does is not scoped to a workspace: the tag it filters on is set by every
+// tenant's VMs. A destructive, all-tenant sweep is opt-in — set
+// SANDRPOD_ALIYUN_ALLOW_CLEANUP=1 to arm it — and it says what it is about to do
+// first. (The AWS driver has the same gate; without one, a stray call wipes the
+// region.)
 func (p *AliyunProvider) Cleanup(ctx context.Context) error {
+	if os.Getenv("SANDRPOD_ALIYUN_ALLOW_CLEANUP") != "1" {
+		return fmt.Errorf("aliyun Cleanup deletes every SandrPod-managed instance in %s regardless of workspace; "+
+			"set SANDRPOD_ALIYUN_ALLOW_CLEANUP=1 to confirm that is what you want", p.region)
+	}
 	vms, err := p.ListVMs(ctx)
 	if err != nil {
 		return err
 	}
 
+	log.Printf("[aliyun] Cleanup: deleting %d SandrPod instance(s) in %s", len(vms), p.region)
 	for _, vm := range vms {
 		if err := p.DeleteVM(ctx, vm.ID); err != nil {
 			// Log the error but continue cleaning up remaining VMs
-			fmt.Printf("failed to delete VM %s: %v\n", vm.ID, err)
+			log.Printf("[aliyun] Cleanup: failed to delete VM %s: %v", vm.ID, err)
 		}
 	}
 

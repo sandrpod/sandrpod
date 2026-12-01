@@ -69,6 +69,10 @@ func CloudInitRootKey(authKey string) string {
 	// a single quote, but strip defensively — a quote would break out of the
 	// shell quoting below and inject into the cloud-init runcmd.
 	authKey = strings.ReplaceAll(authKey, "'", "")
+	// Also strip line breaks: the key is echoed inside a single-quoted YAML
+	// scalar, and a CR/LF would end the runcmd entry and make the rest of the
+	// string a new (attacker-chosen) cloud-init command.
+	authKey = strings.NewReplacer("\r", "", "\n", "").Replace(authKey)
 	return "#cloud-config\nruncmd:\n" +
 		"  - mkdir -p /root/.ssh && chmod 700 /root/.ssh\n" +
 		fmt.Sprintf("  - echo '%s' >> /root/.ssh/authorized_keys\n", authKey) +
@@ -114,8 +118,9 @@ func Run(ctx context.Context, host string, cfg Config, command string) (*Result,
 	}
 
 	deadline := time.Now().Add(registrationWindow)
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	for {
-		client, err := ssh.Dial("tcp", addr, clientCfg)
+		client, err := dialSSH(ctx, dialer, addr, clientCfg)
 		if err == nil {
 			defer client.Close()
 			return runOnce(ctx, client, cfg, command)
@@ -180,4 +185,24 @@ func runOnce(ctx context.Context, client *ssh.Client, cfg Config, command string
 		Stderr:   strings.TrimSpace(stderr.String()),
 		ExitCode: exitCode,
 	}, nil
+}
+
+// dialSSH connects and completes the SSH handshake under ctx, so a cancelled
+// caller does not wait out the dial. ssh.Dial has no context; this is its
+// context-aware counterpart (a bounded dial plus a bounded handshake).
+func dialSSH(ctx context.Context, dialer *net.Dialer, addr string, cfg *ssh.ClientConfig) (*ssh.Client, error) {
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	// Bound the handshake too; clear the deadline once it succeeds so the
+	// session itself is governed by the caller's context.
+	_ = conn.SetDeadline(time.Now().Add(dialTimeout))
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(c, chans, reqs), nil
 }

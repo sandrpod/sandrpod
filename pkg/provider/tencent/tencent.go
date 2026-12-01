@@ -9,9 +9,13 @@ package tencent
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -143,10 +147,7 @@ func (p *TencentProvider) CreateVM(ctx context.Context, req *provider.CreateVMRe
 		return nil, err
 	}
 
-	tags := []*cvm.Tag{{Key: common.StringPtr(tagKey), Value: common.StringPtr("true")}}
-	for k, v := range req.Tags {
-		tags = append(tags, &cvm.Tag{Key: common.StringPtr(k), Value: common.StringPtr(v)})
-	}
+	tags := cvmTags(req.Tags)
 	runReq.TagSpecification = []*cvm.TagSpecification{{
 		ResourceType: common.StringPtr("instance"),
 		Tags:         tags,
@@ -176,6 +177,11 @@ func (p *TencentProvider) CreateVM(ctx context.Context, req *provider.CreateVMRe
 		}
 	}
 
+	// Idempotency for the SDK's own transport retries: without a token a
+	// request that succeeded but whose response was lost comes back as a
+	// second, billable instance.
+	runReq.ClientToken = common.StringPtr(newClientToken())
+
 	resp, err := p.cvmClient.RunInstancesWithContext(ctx, runReq)
 	if err != nil {
 		return nil, fmt.Errorf("failed to run instance: %w", err)
@@ -189,7 +195,8 @@ func (p *TencentProvider) CreateVM(ctx context.Context, req *provider.CreateVMRe
 		ID: instanceID, Name: req.Name, Region: zone,
 		InstanceType: req.InstanceType, State: provider.VMStatePending,
 	}
-	if vm, ok := p.pollForRunningVM(ctx, instanceID); ok {
+	needPublicIP := req.NetworkConfig == nil || req.NetworkConfig.PublicIP
+	if vm, ok := p.pollForRunningVM(ctx, instanceID, needPublicIP); ok {
 		vmInfo = vm
 		if vmInfo.Name == "" {
 			vmInfo.Name = req.Name
@@ -197,9 +204,11 @@ func (p *TencentProvider) CreateVM(ctx context.Context, req *provider.CreateVMRe
 	} else {
 		// Returning a pending machine as if it were ready sends the scheduler
 		// into a health-check wait that ends in an orphan cleanup anyway; say
-		// what happened while the caller still has the create in hand.
-		return vmInfo, fmt.Errorf("instance %s was created but did not reach RUNNING (or get a public IP) within %s — check the zone's capacity and the image/instance-type pairing",
-			instanceID, createVMIPPollTimeout)
+		// what happened while the caller still has the create in hand — and
+		// give the machine back, or it bills forever with nothing pointing at
+		// it.
+		return vmInfo, fmt.Errorf("instance %s was created but did not reach RUNNING (or get a public IP) within %s — check the zone's capacity and the image/instance-type pairing (%s)",
+			instanceID, createVMIPPollTimeout, p.terminateAfterFailedCreate(instanceID))
 	}
 
 	p.mu.Lock()
@@ -208,9 +217,12 @@ func (p *TencentProvider) CreateVM(ctx context.Context, req *provider.CreateVMRe
 	return vmInfo, nil
 }
 
-// pollForRunningVM polls DescribeInstances until the instance is Running or has
-// a public IP, or the bounded timeout expires.
-func (p *TencentProvider) pollForRunningVM(ctx context.Context, instanceID string) (*provider.VMInfo, bool) {
+// pollForRunningVM polls DescribeInstances until the instance is Running (and,
+// when one was requested, has a public IP), or the bounded timeout expires.
+// Requiring both matters: the state flips to Running a few seconds before the
+// address appears, and returning then handed the scheduler an empty PublicIP
+// that it treats as a failed create and destroys the machine over.
+func (p *TencentProvider) pollForRunningVM(ctx context.Context, instanceID string, needPublicIP bool) (*provider.VMInfo, bool) {
 	pollCtx, cancel := context.WithTimeout(ctx, createVMIPPollTimeout)
 	defer cancel()
 	ticker := time.NewTicker(5 * time.Second)
@@ -220,7 +232,7 @@ func (p *TencentProvider) pollForRunningVM(ctx context.Context, instanceID strin
 	for {
 		if vm, err := p.describeOne(pollCtx, instanceID); err == nil && vm != nil {
 			last = vm
-			if vm.PublicIP != "" || vm.State == provider.VMStateRunning {
+			if vm.State == provider.VMStateRunning && (!needPublicIP || vm.PublicIP != "") {
 				return vm, true
 			}
 		}
@@ -255,7 +267,10 @@ func (p *TencentProvider) DeleteVM(ctx context.Context, vmID string) error {
 	// else (or a genuinely stuck operation) is still a failure.
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
-		if _, err := p.cvmClient.TerminateInstancesWithContext(ctx, req); err == nil {
+		if _, err := p.cvmClient.TerminateInstancesWithContext(ctx, req); err == nil || isNotFound(err) {
+			// Already gone is the outcome the caller wanted; reporting it as a
+			// failure made orphan cleanup say "terminate it by hand" about a
+			// machine that no longer exists.
 			lastErr = nil
 			break
 		} else {
@@ -327,7 +342,11 @@ func (p *TencentProvider) ListVMs(ctx context.Context) ([]*provider.VMInfo, erro
 }
 
 const (
-	tatExecTimeout         = 5 * time.Minute
+	// tatExecTimeout bounds the local poll when the caller has no deadline. It
+	// must outlast the command's own budget: at 5 minutes it gave up while a
+	// 15-minute install was still running, and reported a timeout the remote
+	// task had not hit.
+	tatExecTimeout         = tatCommandTimeout + 5*time.Minute
 	tatRegistrationTimeout = 3 * time.Minute
 	// tatCommandTimeout is the command's own execution budget, sent with every
 	// RunCommand. TAT defaults it to 60 seconds, and this provider left it at the
@@ -488,10 +507,7 @@ func derefInt64(p *int64) int64 {
 // instance's automation agent has not come online yet.
 func isAgentNotReady(err error) bool {
 	var apiErr *sdkerrors.TencentCloudSDKError
-	if e, ok := err.(*sdkerrors.TencentCloudSDKError); ok {
-		apiErr = e
-	}
-	if apiErr == nil {
+	if !errors.As(err, &apiErr) {
 		return false
 	}
 	code := apiErr.GetCode()
@@ -559,32 +575,73 @@ func (p *TencentProvider) GetDefaultImage(ctx context.Context, region string) (s
 		{Name: common.StringPtr("platform"), Values: []*string{common.StringPtr("Ubuntu")}},
 	}
 	req.Limit = common.Uint64Ptr(100)
-	resp, err := p.cvmClient.DescribeImagesWithContext(ctx, req)
-	if err != nil {
-		return "", fmt.Errorf("failed to describe images: %w", err)
-	}
-	if resp.Response == nil || len(resp.Response.ImageSet) == 0 {
-		return "", fmt.Errorf("no public Ubuntu image found")
-	}
-	// Pick the newest by CreatedTime.
-	newest := resp.Response.ImageSet[0]
-	for _, img := range resp.Response.ImageSet[1:] {
-		if strVal(img.CreatedTime) > strVal(newest.CreatedTime) {
-			newest = img
+
+	// The bootstrap installs Docker via apt on an x86_64 machine. The newest
+	// Ubuntu public image can be an ARM build or a GPU/CUDA variant, and either
+	// one fails RunInstances against a plain S5 type — so usability is filtered
+	// here (the API's own filters do not cover it reliably).
+	usable := func(img *cvm.Image) bool {
+		arch := strVal(img.Architecture)
+		if arch != "" && !strings.EqualFold(arch, "x86_64") {
+			return false
 		}
+		n := strings.ToLower(strVal(img.ImageName) + " " + strVal(img.ImageDescription))
+		return !strings.Contains(n, "gpu") && !strings.Contains(n, "cuda")
+	}
+
+	var newest *cvm.Image
+	var offset uint64
+	for page := 0; page < 5; page++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		req.Offset = common.Uint64Ptr(offset)
+		resp, err := p.cvmClient.DescribeImagesWithContext(ctx, req)
+		if err != nil {
+			return "", fmt.Errorf("failed to describe images: %w", err)
+		}
+		if resp.Response == nil || len(resp.Response.ImageSet) == 0 {
+			break
+		}
+		for _, img := range resp.Response.ImageSet {
+			if !usable(img) {
+				continue
+			}
+			if newest == nil || strVal(img.CreatedTime) > strVal(newest.CreatedTime) {
+				newest = img
+			}
+		}
+		if len(resp.Response.ImageSet) < 100 {
+			break
+		}
+		offset += uint64(len(resp.Response.ImageSet))
+	}
+	if newest == nil {
+		return "", fmt.Errorf("no usable x86_64 public Ubuntu image found (gpu/cuda and non-x86_64 variants excluded)")
 	}
 	return strVal(newest.ImageId), nil
 }
 
 // Cleanup deletes all SandrPod-managed instances.
+//
+// It has no caller in the server, but an embedding build can reach it, and what
+// it does is not scoped to a workspace: the tag it filters on is set by every
+// tenant's VMs. A destructive, all-tenant sweep is opt-in — set
+// SANDRPOD_TENCENT_ALLOW_CLEANUP=1 to arm it. (The AWS driver has the same gate;
+// without one, a stray call wipes the region.)
 func (p *TencentProvider) Cleanup(ctx context.Context) error {
+	if os.Getenv("SANDRPOD_TENCENT_ALLOW_CLEANUP") != "1" {
+		return fmt.Errorf("tencent Cleanup deletes every SandrPod-managed instance in %s regardless of workspace; "+
+			"set SANDRPOD_TENCENT_ALLOW_CLEANUP=1 to confirm that is what you want", p.region)
+	}
 	vms, err := p.ListVMs(ctx)
 	if err != nil {
 		return err
 	}
+	log.Printf("[tencent] Cleanup: terminating %d SandrPod instance(s) in %s", len(vms), p.region)
 	for _, vm := range vms {
 		if err := p.DeleteVM(ctx, vm.ID); err != nil {
-			fmt.Printf("failed to delete instance %s: %v\n", vm.ID, err)
+			log.Printf("[tencent] Cleanup: failed to delete instance %s: %v", vm.ID, err)
 		}
 	}
 	return nil
@@ -600,13 +657,27 @@ func (p *TencentProvider) zoneFor(requested string) (string, error) {
 		zone = p.zone
 	}
 	if zone == "" {
-		return "", fmt.Errorf("provider \"tencent\" needs a zone: set SANDRPOD_TENCENT_ZONE or pass the zone as the request's region (e.g. ap-guangzhou-3)")
+		return "", fmt.Errorf("provider \"tencent\" needs a zone: set TENCENTCLOUD_ZONE or pass the zone as the request's region (e.g. ap-guangzhou-3)")
 	}
 	if p.region != "" && !strings.HasPrefix(zone, p.region+"-") {
 		return "", fmt.Errorf("zone %q is not in region %q: the tencent client is bound to %q, and a create names a zone inside it",
 			zone, p.region, p.region)
 	}
 	return zone, nil
+}
+
+// cvmTags builds the launch tags. The reserved ownership key cannot be
+// redefined: a duplicate tag key is rejected by the API and fails the whole
+// create.
+func cvmTags(extra map[string]string) []*cvm.Tag {
+	tags := []*cvm.Tag{{Key: common.StringPtr(tagKey), Value: common.StringPtr("true")}}
+	for k, v := range extra {
+		if k == "" || k == tagKey {
+			continue
+		}
+		tags = append(tags, &cvm.Tag{Key: common.StringPtr(k), Value: common.StringPtr(v)})
+	}
+	return tags
 }
 
 // internetAccessible decides the public-IP settings from the request. The
@@ -655,4 +726,39 @@ func isOperationInProgress(err error) bool {
 		return false
 	}
 	return strings.Contains(apiErr.Code, "OperationInProgress")
+}
+
+// newClientToken makes RunInstances idempotent for the SDK's own transport
+// retries: a request that succeeded but whose response was lost would
+// otherwise come back as a second, billable instance.
+func newClientToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("sandrpod-%d", time.Now().UnixNano())
+	}
+	return "sandrpod-" + hex.EncodeToString(b[:])
+}
+
+// isNotFound reports the "this instance does not exist" refusal, which is the
+// success outcome of a delete.
+func isNotFound(err error) bool {
+	var apiErr *sdkerrors.TencentCloudSDKError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return strings.Contains(apiErr.Code, "NotFound") || strings.Contains(apiErr.Code, "NotExist")
+}
+
+// terminateAfterFailedCreate gives back an instance whose create failed after
+// RunInstances. Its own context: the caller's is usually already cancelled
+// (that is why the create failed), and cleanup inheriting it fails exactly when
+// it is needed.
+func (p *TencentProvider) terminateAfterFailedCreate(vmID string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := p.DeleteVM(ctx, vmID); err != nil {
+		log.Printf("[tencent] failed create: terminate %s: %v", vmID, err)
+		return fmt.Sprintf("instance %s left running, terminate it by hand", vmID)
+	}
+	return fmt.Sprintf("instance %s terminated", vmID)
 }
