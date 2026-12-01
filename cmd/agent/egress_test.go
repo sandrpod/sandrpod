@@ -161,8 +161,13 @@ func withControlPlane(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	oldURL, oldToken, oldName := *apiURL, *token, *name
+	oldActive := activeToken()
 	*apiURL, *token, *name = srv.URL, "test-token", "sb-egress"
-	t.Cleanup(func() { *apiURL, *token, *name = oldURL, oldToken, oldName })
+	setToken("test-token")
+	t.Cleanup(func() {
+		*apiURL, *token, *name = oldURL, oldToken, oldName
+		setToken(oldActive)
+	})
 	return srv
 }
 
@@ -177,7 +182,7 @@ func TestFetchEgressPolicy(t *testing.T) {
 		_, _ = io.WriteString(w, `{"sandbox":"sb-egress","policy":{"allowed_domains":["api.example.com"]}}`)
 	})
 
-	p, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, token: *token, sandbox: *name})
+	p, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, sandbox: *name})
 	if err != nil {
 		t.Fatalf("fetchEgressPolicy: %v", err)
 	}
@@ -192,7 +197,7 @@ func TestFetchEgressPolicy_NoPolicyMeansDenyAll(t *testing.T) {
 	withControlPlane(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"sandbox":"sb-egress","policy":null}`)
 	})
-	p, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, token: *token, sandbox: *name})
+	p, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, sandbox: *name})
 	if err != nil {
 		t.Fatalf("fetchEgressPolicy: %v", err)
 	}
@@ -209,7 +214,7 @@ func TestFetchEgressPolicy_NotFoundIsNotRegistered(t *testing.T) {
 	withControlPlane(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sandbox not found", http.StatusNotFound)
 	})
-	if _, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, token: *token, sandbox: *name}); !errors.Is(err, errSandboxNotRegistered) {
+	if _, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, sandbox: *name}); !errors.Is(err, errSandboxNotRegistered) {
 		t.Fatalf("404 should report errSandboxNotRegistered, got %v", err)
 	}
 }
@@ -218,7 +223,7 @@ func TestFetchEgressPolicy_ServerErrorIsAnError(t *testing.T) {
 	withControlPlane(t, func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	})
-	if _, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, token: *token, sandbox: *name}); err == nil {
+	if _, err := fetchEgressPolicy(context.Background(), egressTarget{apiURL: *apiURL, sandbox: *name}); err == nil {
 		t.Fatal("a 500 must be reported as an error so the current policy is kept")
 	}
 }
@@ -489,7 +494,7 @@ func TestFetchEgressDecision(t *testing.T) {
 		_, _ = io.WriteString(w, `{"allow":false,"code":"not_allowed","reason":"nope"}`)
 	})
 
-	v, err := fetchEgressDecision(context.Background(), egressTarget{apiURL: *apiURL, token: *token, sandbox: *name}, "example.com", 443)
+	v, err := fetchEgressDecision(context.Background(), egressTarget{apiURL: *apiURL, sandbox: *name}, "example.com", 443)
 	if err != nil {
 		t.Fatalf("fetchEgressDecision: %v", err)
 	}
@@ -617,7 +622,10 @@ func withCredentialFlags(t *testing.T, names, files string, plaintext bool) {
 	t.Helper()
 	oldNames, oldFiles, oldPlain := *credentialMask, *credentialMaskFiles, *credentialPlaintext
 	*credentialMask, *credentialMaskFiles, *credentialPlaintext = names, files, plaintext
-	t.Cleanup(func() { *credentialMask, *credentialMaskFiles, *credentialPlaintext = oldNames, oldFiles, oldPlain })
+	t.Cleanup(func() {
+		*credentialMask, *credentialMaskFiles, *credentialPlaintext = oldNames, oldFiles, oldPlain
+		cleanupMaskedFiles() // the masked copies are one per process now
+	})
 }
 
 // ─── control-plane capability probe ────────────────────────────────────────

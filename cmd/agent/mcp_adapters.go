@@ -55,13 +55,17 @@ func (a *mcpAuditAdapter) Record(ev mcpbridge.AuditEvent) {
 		caller = "mcp.bridge:" + ev.Prompt
 	}
 
-	_ = a.rec.Record(audit.Event{
+	if err := a.rec.Record(audit.Event{
 		Source:   audit.Source(ev.Source),
 		Decision: string(ev.Decision),
 		Path:     "mcp:" + ev.Server, // grouping key — never a real path
 		Caller:   caller,
 		Reason:   reason,
-	})
+	}); err != nil {
+		// Audit is a compliance control: a write that silently failed would
+		// leave the record looking complete.
+		log.Printf("audit: record %s decision failed: %v", ev.Source, err)
+	}
 }
 
 // redactReason assembles the free-text reason line. We never log argsSummary
@@ -195,7 +199,11 @@ func newMCPPermissionAdapter(notifier permission.Notifier, storePath string, sco
 func (a *mcpPermissionAdapter) loadIfChanged() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.loadIfChangedLocked()
+}
 
+// loadIfChangedLocked is loadIfChanged for a caller that already holds a.mu.
+func (a *mcpPermissionAdapter) loadIfChangedLocked() {
 	fi, err := os.Stat(a.storePath)
 	if os.IsNotExist(err) {
 		if a.seen != (fileStamp{}) {
@@ -309,7 +317,15 @@ func (a *mcpPermissionAdapter) flushLocked() error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, a.storePath)
+	if err := os.Rename(tmp, a.storePath); err != nil {
+		return err
+	}
+	// Record the revision written, so the next Check does not re-read and
+	// re-parse the file it just produced.
+	if fi, err := os.Stat(a.storePath); err == nil {
+		a.seen = fileStamp{mod: fi.ModTime(), size: fi.Size()}
+	}
+	return nil
 }
 
 // Check is the PermissionGate impl. Resolution order for non-sensitive
@@ -386,8 +402,8 @@ func (a *mcpPermissionAdapter) Check(ctx context.Context, evt mcpbridge.Permissi
 		// struct, so without this a hand-edit made while the agent runs
 		// (e.g. an operator-added "server:*" wildcard) would be clobbered
 		// by the next dialog click.
-		a.loadIfChanged()
 		a.mu.Lock()
+		a.loadIfChangedLocked()
 		if evt.Source == "mcp.call" {
 			a.grants.Tools[a.callGrantKey(evt)] = true
 		} else {

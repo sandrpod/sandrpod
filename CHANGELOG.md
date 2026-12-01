@@ -10,6 +10,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Fixed
 
+- **`sandrpod-agent`: leaked temp directories, a frozen credential, a silent
+  masking gap.** From a review of `cmd/agent`:
+
+  - The sandbox policy is rebuilt on every spawn, and building it re-wrote the
+    masked credential files into a **new** temp directory each time. One
+    directory per executed command leaked until the disk filled. The copies now
+    live in one directory, rewritten only when a source file changes, and it is
+    removed at shutdown.
+  - The egress sync loop, the decider and the audit uploader captured the
+    credential at startup. After a delayed enrolment replaced an expiring join
+    token with a worker key, they kept presenting the retired one: policy sync
+    and audit uploads got 401, and in decider mode every destination was
+    refused. All three read the current credential per request.
+  - `-egress-mode=decider` skipped credential masking entirely — no masker, no
+    TLS termination, no warning — while `-credential-mask` was set. Both proxy
+    modes now configure it through one function.
+  - `openBrowser` handed the remote server's OAuth URL to the system launcher
+    unchecked: a `file:`, UNC or custom-scheme URL would run a local program, and
+    on macOS an argument starting with `-` is an option to `open`. It now accepts
+    only `http(s)` with a host, and reaps the child.
+  - Every exit path now goes through one shutdown: the 410 ("deleted on the
+    platform") path used to `os.Exit` before draining the MCP bridge, stopping
+    the egress proxy and its sync loop, or removing `/tmp/sandrpod-egress-*`;
+    the audit uploader is stopped so its last batch is sent. A failed yamux
+    session backs off instead of looping.
+  - The agent had two version variables, and only one was ever injected: release
+    binaries reported `dev` in the startup log and the audit header. One
+    `main.version`, stamped by the Makefile and the release workflow.
+  - A failed mask-directory rebuild no longer leaves the tracked directory
+    pointing at a path it just removed (the next spawn would have been handed
+    fakes that no longer exist); the new directory is built before the old one is
+    dropped.
+  - The audit uploader refuses to send a request with no credential (it would
+    have presented `Bearer ` with an empty token), and an agent with no
+    credential at all leaves uploads off instead of starting a loop that can
+    never succeed.
+  - MCP: a failed audit write is logged like the other sinks, a permanent grant
+    is written under one lock (no reload/flush gap), the just-written file's
+    stamp is remembered, and the child environment is set once.
 - **The E2B surface decodes requests instead of guessing at them.** A review of
   `pkg/e2bcompat` turned up several places where a malformed or unlucky request
   was silently turned into a different one:

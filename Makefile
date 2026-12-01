@@ -11,7 +11,7 @@ build: ## Build all binaries for the current platform
 # Stamp build version into the agent so audit events carry an identifying string.
 # Override via VERSION=v1.2.3 make build-all; default is dirty git short-sha.
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS_AGENT := -s -w -X main.agentVersion=$(VERSION)
+LDFLAGS_AGENT := -s -w -X main.version=$(VERSION)
 LDFLAGS_BARE  := -s -w
 
 build-all: ## Cross-compile release binaries into dist/

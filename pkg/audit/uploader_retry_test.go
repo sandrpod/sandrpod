@@ -3,10 +3,12 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -89,5 +91,40 @@ func TestUploader_RetryDoesNotDropBatch(t *testing.T) {
 		if !seen[want] {
 			t.Errorf("event %q was DROPPED after the POST retry (got %v)", want, gotPaths)
 		}
+	}
+}
+
+// A TokenFn that has no credential yet must not produce "Authorization: Bearer "
+// — the batch is refused locally and retried once the credential exists.
+func TestUploader_EmptyTokenIsNotSent(t *testing.T) {
+	dir := t.TempDir()
+	rec, err := NewRecorder(Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("NewRecorder: %v", err)
+	}
+	defer rec.Close()
+
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer srv.Close()
+
+	u, err := NewUploader(UploaderOptions{
+		URL: srv.URL, Recorder: rec, TokenFn: func() string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewUploader: %v", err)
+	}
+	if u == nil {
+		t.Fatal("an uploader with a URL and a TokenFn must start; the empty token is a per-request condition")
+	}
+	batch := Batch{Version: CurrentBatchVersion, Events: []Event{{Source: Source("permission"), Decision: "allow", Path: "/x"}}}
+	err = u.post(context.Background(), batch)
+	if !errors.Is(err, errNoCredential) {
+		t.Fatalf("post with an empty credential: %v, want errNoCredential", err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("posted %d request(s) with an empty bearer", got)
 	}
 }

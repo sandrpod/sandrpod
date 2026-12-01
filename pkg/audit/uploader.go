@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,6 +40,11 @@ type UploaderOptions struct {
 	URL string
 	// Token is sent verbatim as `Authorization: Bearer <Token>`.
 	Token string
+	// TokenFn, when set, supplies the token per request instead of Token. An
+	// agent whose credential is replaced at runtime (a join token exchanged for
+	// a worker key after a delayed enrolment) passes this so uploads do not keep
+	// presenting the retired one.
+	TokenFn func() string
 	// Recorder is the live audit recorder. Uploader reads its Dir() to
 	// find files; it does not touch the recorder's open file directly.
 	Recorder *Recorder
@@ -75,6 +81,9 @@ type Uploader struct {
 	stopped chan struct{}
 }
 
+// errNoCredential means the uploader has no credential to present yet.
+var errNoCredential = errors.New("audit upload: no credential to present")
+
 // cursorState lives in audit.cursor (JSON). One file at a time is "in
 // progress"; once we drain it, we delete the rotated file (or, for
 // active.log, advance offset and stay).
@@ -83,12 +92,12 @@ type cursorState struct {
 	Offset int64  `json:"offset"`
 }
 
-// NewUploader constructs an Uploader. If URL or Token is empty, returns nil
-// (uploads disabled — auditing still happens locally). This lets the
-// agent main wire the uploader unconditionally and let configuration drive
-// the behavior.
+// NewUploader constructs an Uploader. If URL is empty, or there is no
+// credential at all (neither Token nor TokenFn), it returns nil: uploads are
+// disabled and auditing still happens locally. This lets the agent main wire
+// the uploader unconditionally and let configuration drive the behavior.
 func NewUploader(opts UploaderOptions) (*Uploader, error) {
-	if opts.URL == "" || opts.Token == "" {
+	if opts.URL == "" || (opts.Token == "" && opts.TokenFn == nil) {
 		return nil, nil
 	}
 	if opts.Recorder == nil {
@@ -303,7 +312,18 @@ func (u *Uploader) post(ctx context.Context, batch Batch) error {
 		return fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+u.opts.Token)
+	tok := u.opts.Token
+	if u.opts.TokenFn != nil {
+		tok = u.opts.TokenFn()
+	}
+	if tok == "" {
+		// TokenFn is how an agent whose credential is replaced at runtime
+		// supplies it; before that replacement there is nothing to present.
+		// Sending "Bearer " would only make the server log a malformed request
+		// (and could lock the address under an auth-failure limit).
+		return errNoCredential
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("X-Sandrpod-Agent-Version", u.opts.AgentVersion)
 	req.Header.Set("X-Sandrpod-Sandbox-Name", u.opts.SandboxName)
 

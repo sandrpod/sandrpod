@@ -275,7 +275,7 @@ sandrpod-tray seed                       # 强制装默认 hardlock + 命令策�
 - `-audit-upload-url` 为空 → 仅本地落 NDJSON，运维手工 scp / rsync 拉走
 - 非空 → 后台 goroutine 30s 扫一次，批量 POST，HTTP 失败指数退避到 10min
 
-**版本注入**：通过 `-ldflags="-X main.agentVersion=$VERSION"` 把 git sha 烧进二进制，每条审计带 `agent_version` 字段，方便服务端按版本归因行为变化。
+**版本注入**：通过 `-ldflags="-X main.version=$VERSION"` 把 git sha 烧进二进制，每条审计带 `agent_version` 字段，方便服务端按版本归因行为变化。
 
 ---
 

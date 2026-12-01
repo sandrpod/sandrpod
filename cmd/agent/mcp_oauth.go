@@ -8,10 +8,13 @@
 package main
 
 import (
+	"fmt"
 	"log"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/sandrpod/sandrpod/pkg/homedir"
 	"github.com/sandrpod/sandrpod/pkg/mcpbridge"
@@ -40,15 +43,42 @@ func buildMCPOAuthOptions() *mcpbridge.OAuthOptions {
 	}
 }
 
-// openBrowser opens url in the user's default browser. The agent runs in the
-// user session (not a system service), so this works on all three desktops.
-func openBrowser(url string) error {
+// openBrowser opens an OAuth authorization URL in the user's default browser.
+//
+// The URL comes from the remote MCP server's metadata, so it is untrusted: only
+// http(s) is passed on. Anything else (file:, a UNC path, a custom scheme) would
+// have the system launcher run a local program or fetch a remote one. On macOS
+// an argument starting with "-" is read as an option to `open` (there is an
+// option that launches an application), so that shape is refused too.
+//
+// The child is reaped: os/exec does not wait by itself, and an unwaited child
+// stays a zombie until the agent exits.
+func openBrowser(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("refusing to open a %q URL (only http/https)", u.Scheme)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("refusing to open a URL with no host")
+	}
+	if strings.HasPrefix(rawURL, "-") {
+		return fmt.Errorf("refusing a URL that starts with '-'")
+	}
+	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		return exec.Command("open", url).Start()
+		cmd = exec.Command("open", rawURL)
 	case "windows":
-		return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
 	default:
-		return exec.Command("xdg-open", url).Start()
+		cmd = exec.Command("xdg-open", rawURL)
 	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }

@@ -34,7 +34,10 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           VERSION="${GITHUB_REF_NAME}"
-          LDFLAGS="-s -w -X github.com/sandrpod/sandrpod/pkg/server.version=${VERSION}"
+          # main.version is the agent's (cmd/agent); the server stamps its own
+          # package variable. The linker ignores an -X for a symbol a given
+          # binary does not have, so one LDFLAGS serves both builds.
+          LDFLAGS="-s -w -X github.com/sandrpod/sandrpod/pkg/server.version=${VERSION} -X main.version=${VERSION}"
 
           # API server (linux only — it's the control plane).
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \

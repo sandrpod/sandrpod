@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -29,6 +30,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,13 +47,22 @@ import (
 	"github.com/sandrpod/sandrpod/pkg/tunnel"
 )
 
-// agentVersion is overridden at build time via -ldflags "-X main.agentVersion=…".
-// Default "dev" makes local builds clearly distinguishable on the server side.
-var agentVersion = "dev"
-
 // permissionStore is the store installPermissionGate loaded, so the OS sandbox
 // can mask exactly the paths the gate hard-locks without loading it twice.
 var permissionStore *permission.Store
+
+// sharedUploader is the running audit uploader, stopped at shutdown so the last
+// batch is drained instead of being lost with the process.
+var sharedUploader *audit.Uploader
+
+// maskedDir is the single directory the masked credential copies live in (see
+// maskedFiles): one per process, removed at shutdown.
+var (
+	maskedMu     sync.Mutex
+	maskedDir    string
+	maskedStamps map[string]fileStamp
+	masked       []*egress.MaskedFile
+)
 
 // sharedAuditRecorder is set by installAuditPipeline and reused by the MCP
 // bridge so both subsystems write through the same Recorder (= same mutex,
@@ -238,8 +249,10 @@ var (
 	mcpOAuthTokenDir = flag.String("mcp-oauth-token-dir", envOr("SANDRPOD_MCP_OAUTH_TOKEN_DIR", ""), "Directory for persisted OAuth tokens (default: ~/.sandrpod/oauth).")
 )
 
-// version is stamped at release time via -ldflags "-X main.version=v…"
-// (see .github/workflows/release.yml).
+// version is stamped at build time via -ldflags "-X main.version=v…" (Makefile
+// and .github/workflows/release.yml). It is the one version the agent reports:
+// the startup log and the audit uploader header both read it. Default "dev"
+// makes local builds clearly distinguishable on the server side.
 var version = "dev"
 
 func main() {
@@ -352,6 +365,7 @@ func main() {
 		connectLoop(ctx, agentHandler)
 		if ctx.Err() == nil {
 			log.Printf("Tunnel closed for good; exiting so the service manager decides whether to restart")
+			shutdownAgent()
 			os.Exit(0)
 		}
 	}()
@@ -361,13 +375,38 @@ func main() {
 	<-sigChan
 	log.Println("Shutting down...")
 
-	// Drain in-flight MCP tool calls before tearing down so we don't
-	// leave HTTP clients hanging on a half-served response. The agent
-	// tunnel disconnects shortly after we cancel ctx, so 10s is plenty
-	// for any in-flight call to either return or be abandoned.
-	shutdownMCPBridge(10 * time.Second)
+	// Drain in-flight MCP tool calls, stop the egress proxy and its sync loop,
+	// and remove the directories this run created, before tearing down. The
+	// tunnel disconnects shortly after we cancel ctx.
+	shutdownAgent()
 	cancel()
 }
+
+// shutdownAgent releases what the process holds outside the tunnel. Every exit
+// path goes through it: a signal, and the 410 that means the sandbox was
+// deleted on the platform (which used to os.Exit straight past the cleanup,
+// leaving the MCP sockets and /tmp/sandrpod-* behind).
+func shutdownAgent() {
+	shutdownOnce.Do(func() {
+		shutdownMCPBridge(10 * time.Second)
+		if sharedUploader != nil {
+			sharedUploader.Stop()
+		}
+		if egressSyncStop != nil {
+			egressSyncStop()
+		}
+		if startedEgress != nil {
+			_ = startedEgress.Close()
+		}
+		if egressDir != "" {
+			_ = os.RemoveAll(egressDir)
+		}
+		cleanupMaskedFiles()
+	})
+}
+
+// shutdownOnce guards shutdownAgent: both exit paths (signal, 410) may race.
+var shutdownOnce sync.Once
 
 // installPermissionGate wires the permission manager into the toolbox's
 // embedded executor based on the --permission-mode flag.
@@ -568,7 +607,7 @@ func installEgress() error {
 			return err
 		}
 		log.Printf("egress: policy from control plane (%s); deny-all until the first sync", describeEgressListen(srv))
-		target := egressTarget{apiURL: *apiURL, token: activeToken(), sandbox: *name}
+		target := egressTarget{apiURL: *apiURL, sandbox: *name}
 		ctx, cancel := context.WithCancel(context.Background())
 		egressSyncStop = cancel
 		go syncEgressPolicy(ctx, srv, target, *egressSync)
@@ -591,10 +630,45 @@ var egressSyncStop context.CancelFunc
 // so the goroutine never reads the process's flag variables. Reading them in
 // the loop would race with anything that re-reads flags at runtime (and did
 // race with the tests that restore them).
+//
+// The token is deliberately NOT captured: enrolment may replace an expiring
+// join token with a worker key after this struct is built, and a captured copy
+// would keep the sync loop and the decider on a credential the control plane
+// has stopped accepting.
 type egressTarget struct {
 	apiURL  string
-	token   string
 	sandbox string
+}
+
+// bearer is the credential to present right now.
+func (t egressTarget) bearer() string { return activeToken() }
+
+// applyCredentialOptions puts the credential masker and the TLS-terminating CA
+// on opts. Every proxy that can carry a request must go through it, whatever
+// mode it runs in.
+func applyCredentialOptions(opts *egress.Options) error {
+	masker := credentialMasker()
+	if masker == nil {
+		return nil
+	}
+	ca, err := loadEgressCA()
+	if err != nil {
+		return err
+	}
+	ports, err := parsePorts(*credentialPorts)
+	if err != nil {
+		return err
+	}
+	opts.Mask = masker
+	opts.CA = ca
+	opts.Terminate = &egress.TerminateOptions{
+		CADir:   *credentialCA,
+		Exclude: splitList(*credentialExclude),
+		Ports:   ports,
+	}
+	log.Printf("egress: credential masking on for %v; TLS is terminated for allowed hosts except %v",
+		masker.Names(), splitList(*credentialExclude))
+	return nil
 }
 
 // startEgressServer starts the proxies and hands their address to every
@@ -604,24 +678,8 @@ func startEgressServer(compiled *egress.Compiled) (*egress.Server, error) {
 		Policy: compiled,
 		Sink:   egressAuditSink{rec: sharedAuditRecorder},
 	}
-	if masker := credentialMasker(); masker != nil {
-		ca, err := loadEgressCA()
-		if err != nil {
-			return nil, err
-		}
-		opts.Mask = masker
-		opts.CA = ca
-		ports, err := parsePorts(*credentialPorts)
-		if err != nil {
-			return nil, err
-		}
-		opts.Terminate = &egress.TerminateOptions{
-			CADir:   *credentialCA,
-			Exclude: splitList(*credentialExclude),
-			Ports:   ports,
-		}
-		log.Printf("egress: credential masking on for %v; TLS is terminated for allowed hosts except %v",
-			masker.Names(), splitList(*credentialExclude))
+	if err := applyCredentialOptions(&opts); err != nil {
+		return nil, err
 	}
 	// If the OS sandbox is going to take the network away, the proxy must be
 	// reachable over a file instead of a port: nothing on the host's loopback
@@ -654,7 +712,7 @@ func startEgressServer(compiled *egress.Compiled) (*egress.Server, error) {
 // verdict comes from the server. An empty policy there means "no literal is
 // special-cased", which is the conservative direction.
 func startDeciderEgress(guard *egress.Compiled) (*egress.Server, error) {
-	target := egressTarget{apiURL: *apiURL, token: activeToken(), sandbox: *name}
+	target := egressTarget{apiURL: *apiURL, sandbox: *name}
 	opts := egress.Options{
 		Policy: guard,
 		Sink:   egressAuditSink{rec: sharedAuditRecorder},
@@ -666,6 +724,12 @@ func startDeciderEgress(guard *egress.Compiled) (*egress.Server, error) {
 		// it is not meant to be. Ten seconds is short enough that "tighten now"
 		// still means now.
 		DecideCacheTTL: 10 * time.Second,
+	}
+	// Masking is a property of the proxy, not of how it decides: a decider that
+	// skipped it would silently send real credentials while -credential-mask was
+	// set, which is the one failure mode the operator cannot see.
+	if err := applyCredentialOptions(&opts); err != nil {
+		return nil, err
 	}
 	if netnsWanted() {
 		dir, err := egressSocketDir()
@@ -697,8 +761,8 @@ func fetchEgressDecision(ctx context.Context, target egressTarget, host string, 
 		return egress.Verdict{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if target.token != "" {
-		req.Header.Set("Authorization", "Bearer "+target.token)
+	if tok := target.bearer(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
@@ -813,8 +877,8 @@ func fetchEgressPolicy(ctx context.Context, target egressTarget) (*egress.Policy
 	if err != nil {
 		return nil, err
 	}
-	if target.token != "" {
-		req.Header.Set("Authorization", "Bearer "+target.token)
+	if tok := target.bearer(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
 	if err != nil {
@@ -925,15 +989,15 @@ func maskedFiles(m *egress.Masker) []*egress.MaskedFile {
 	if len(paths) == 0 {
 		return nil
 	}
-	dir, err := os.MkdirTemp("", "sandrpod-masked-")
-	if err != nil {
-		log.Printf("credential masking: %v", err)
-		return nil
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		log.Printf("credential masking: %v", err)
-	}
-	var out []*egress.MaskedFile
+
+	// This runs on every spawn (the sandbox policy is rebuilt per child), so a
+	// fresh temp directory per call leaked one directory per executed command.
+	// One directory is reused and rewritten only when a source file changes.
+	maskedMu.Lock()
+	defer maskedMu.Unlock()
+
+	expanded := make([]string, 0, len(paths))
+	stamps := make(map[string]fileStamp, len(paths))
 	for _, raw := range paths {
 		path := raw
 		if strings.HasPrefix(path, "~/") {
@@ -943,6 +1007,34 @@ func maskedFiles(m *egress.Masker) []*egress.MaskedFile {
 			}
 			path = filepath.Join(home, strings.TrimPrefix(path, "~/"))
 		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		expanded = append(expanded, path)
+		stamps[path] = fileStamp{mod: fi.ModTime(), size: fi.Size()}
+	}
+	if len(expanded) == 0 {
+		return nil
+	}
+	if maskedDir != "" && maps.Equal(stamps, maskedStamps) {
+		return masked
+	}
+
+	// Something changed (or this is the first call): build the new directory
+	// first, swap, then drop the old one. Deleting first and failing to create
+	// the replacement would leave maskedDir pointing at a path that no longer
+	// exists, and the next call would hand that stale cache back.
+	dir, err := os.MkdirTemp("", "sandrpod-masked-")
+	if err != nil {
+		log.Printf("credential masking: %v", err)
+		return nil
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		log.Printf("credential masking: %v", err)
+	}
+	var out []*egress.MaskedFile
+	for _, path := range expanded {
 		mf, err := m.MaskFile(path, dir)
 		if err != nil {
 			log.Printf("credential masking: %s: %v", path, err)
@@ -952,9 +1044,25 @@ func maskedFiles(m *egress.Masker) []*egress.MaskedFile {
 			continue
 		}
 		out = append(out, mf)
-		log.Printf("credential masking: %s masked (%v)", path, mf.Names)
+	}
+	old := maskedDir
+	maskedDir, maskedStamps, masked = dir, stamps, out
+	if old != "" {
+		// After the swap: a running sandbox may still be reading a fake that
+		// has just been replaced, and the new list is what the next spawn uses.
+		_ = os.RemoveAll(old)
 	}
 	return out
+}
+
+// cleanupMaskedFiles removes the masked-credential directory, if one was made.
+func cleanupMaskedFiles() {
+	maskedMu.Lock()
+	defer maskedMu.Unlock()
+	if maskedDir != "" {
+		_ = os.RemoveAll(maskedDir)
+		maskedDir, maskedStamps, masked = "", nil, nil
+	}
 }
 
 // parsePorts turns "443,8443" into ports. An unparsable entry is a startup
@@ -1063,8 +1171,12 @@ func egressSocketDir() (string, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return "", fmt.Errorf("egress socket dir: %w", err)
 	}
+	egressDir = dir
 	return dir, nil
 }
+
+// egressDir is the socket directory egressSocketDir made, removed at shutdown.
+var egressDir string
 
 // relayProxyEnv is the proxy environment a network-isolated sandbox gets: the
 // relay's loopback address, never the host's.
@@ -1129,8 +1241,9 @@ func applyEgressChildEnv(srv *egress.Server) {
 func egressChildEnv(srv *egress.Server) []string {
 	if srv.UnixSocket() != "" {
 		// Inside the sandbox the proxy is 127.0.0.1:<relay port>, reached
-		// through the relay the sandbox wrapper starts.
-		toolbox.SetChildEnv(relayProxyEnv(srv.Token(), relayListenAddr))
+		// through the relay the sandbox wrapper starts. The environment is
+		// returned to applyEgressChildEnv, which is its only writer — setting
+		// it here too would publish a version without the credential env.
 		egressRelay = &sandbox.Relay{
 			Binary:             selfBinary(),
 			BinaryInSandbox:    relayBinaryPath,
@@ -1346,23 +1459,33 @@ func installAuditPipeline(ctx context.Context, tb *toolbox.Server) error {
 		log.Printf("audit upload disabled (no --audit-upload-url); events will accumulate in %s", dir)
 		return nil
 	}
-	tok := *auditUploadToken
-	if tok == "" {
-		tok = activeToken()
-	}
-	uploader, err := audit.NewUploader(audit.UploaderOptions{
+	opts := audit.UploaderOptions{
 		URL:          *auditUploadURL,
-		Token:        tok,
 		Recorder:     rec,
-		AgentVersion: agentVersion,
+		AgentVersion: version,
 		SandboxName:  *name,
 		HostOS:       runtime.GOOS,
 		HostArch:     runtime.GOARCH,
-	})
+	}
+	if *auditUploadToken != "" {
+		opts.Token = *auditUploadToken
+	} else if activeToken() == "" {
+		// Nothing to authenticate with, and nothing on the way (no credential
+		// was resolved): leave the uploader off rather than POST with an empty
+		// bearer. Local auditing still happens.
+		log.Printf("audit upload disabled (no credential resolved); events stay in %s", dir)
+		return nil
+	} else {
+		// The agent's own credential may still be a join token that enrolment
+		// replaces later; read it per upload rather than freezing it here.
+		opts.Token, opts.TokenFn = activeToken(), activeToken
+	}
+	uploader, err := audit.NewUploader(opts)
 	if err != nil {
 		return fmt.Errorf("audit uploader: %w", err)
 	}
 	if uploader != nil {
+		sharedUploader = uploader
 		uploader.Start(ctx)
 		log.Printf("audit upload enabled — POST → %s every 30s (batch size 200)", *auditUploadURL)
 	}
@@ -1516,8 +1639,13 @@ func connectLoop(ctx context.Context, handler http.Handler) {
 		cfg.KeepAliveInterval = 30 * time.Second
 		session, err := yamux.Server(tunnel.NewWSConn(wsConn), cfg)
 		if err != nil {
-			log.Printf("yamux.Server failed: %v", err)
+			log.Printf("yamux.Server failed: %v — retry in %s", err, *reconnect)
 			wsConn.Close()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(*reconnect):
+			}
 			continue
 		}
 
