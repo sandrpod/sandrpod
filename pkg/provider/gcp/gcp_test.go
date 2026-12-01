@@ -8,6 +8,7 @@ import (
 	"cloud.google.com/go/compute/apiv1/computepb"
 
 	"github.com/sandrpod/sandrpod/pkg/provider"
+	"github.com/sandrpod/sandrpod/pkg/provider/sshexec"
 )
 
 func TestMapGCPState(t *testing.T) {
@@ -79,10 +80,35 @@ func TestBuildLabels(t *testing.T) {
 	if _, ok := labels[""]; ok {
 		t.Errorf("empty label key should be dropped: %v", labels)
 	}
+	// A caller label that sanitizes to the reserved key must not replace the
+	// ownership marker, or the VM drops out of ListVMs and the cloud sweep.
+	reserved := buildLabels(map[string]string{"SandrPod": "false"})
+	if reserved[labelKey] != "true" {
+		t.Errorf("a caller label untagged the VM: %v", reserved)
+	}
+}
+
+// The clients are bound to one zone; a create naming another one produced an
+// instance every other call (and the cloud sweep) could not see.
+func TestCheckZone(t *testing.T) {
+	p := &GCPProvider{zone: "us-central1-a"}
+	if err := p.checkZone(""); err != nil {
+		t.Fatalf("an empty zone must mean the configured one: %v", err)
+	}
+	if err := p.checkZone("us-central1-a"); err != nil {
+		t.Fatalf("the configured zone was refused: %v", err)
+	}
+	err := p.checkZone("europe-west1-b")
+	if err == nil {
+		t.Fatal("a different zone was accepted")
+	}
+	if !strings.Contains(err.Error(), "europe-west1-b") || !strings.Contains(err.Error(), "us-central1-a") {
+		t.Fatalf("the error should name both zones: %v", err)
+	}
 }
 
 func TestGenerateSSHKey(t *testing.T) {
-	signer, authKey, err := generateSSHKey("sandrpod")
+	signer, authKey, _, err := sshexec.GenerateEd25519Key("sandrpod-sandrpod")
 	if err != nil {
 		t.Fatalf("generateSSHKey: %v", err)
 	}
@@ -96,7 +122,7 @@ func TestGenerateSSHKey(t *testing.T) {
 		t.Errorf("authorized key should carry an identifying comment, got %q", authKey)
 	}
 	// Two calls must produce distinct keys (ephemeral, per-VM).
-	_, authKey2, _ := generateSSHKey("sandrpod")
+	_, authKey2, _, _ := sshexec.GenerateEd25519Key("sandrpod-sandrpod")
 	if authKey == authKey2 {
 		t.Error("expected distinct ephemeral keys across calls")
 	}

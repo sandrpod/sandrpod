@@ -22,6 +22,10 @@ type Config struct {
 	// client uses Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS
 	// or the metadata server).
 	CredentialsFile string
+	// SSHKeyDir persists per-VM SSH keys across restarts (empty = memory-only).
+	// The shared SSH executor writes {dir}/gcp-{vm}.pem; without it a control
+	// plane restart cannot execute commands on VMs it already provisioned.
+	SSHKeyDir string
 }
 
 // LoadConfig loads configuration from environment variables.
@@ -32,6 +36,7 @@ func LoadConfig() *Config {
 		Network:         getEnv("GCP_NETWORK", "global/networks/default"),
 		AdminUsername:   getEnv("GCP_ADMIN_USERNAME", "sandrpod"),
 		CredentialsFile: os.Getenv("GCP_CREDENTIALS_FILE"),
+		SSHKeyDir:       os.Getenv("SANDRPOD_SSH_KEY_DIR"),
 	}
 }
 

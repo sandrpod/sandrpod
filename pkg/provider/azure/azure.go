@@ -6,11 +6,16 @@ package azure
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"log"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v6"
@@ -114,10 +119,15 @@ func (p *AzureProvider) CreateVM(ctx context.Context, req *provider.CreateVMRequ
 		return nil, fmt.Errorf("azure requires a subnet resource ID (set SANDRPOD_VM_SUBNET_ID_AZURE)")
 	}
 
+	// The ownership tag cannot be overridden: ListVMs and the cloud sweep find
+	// VMs by it, and a caller tag saying "false" would orphan the machine.
 	tags := map[string]*string{
 		tagKey: to.Ptr("true"),
 	}
 	for k, v := range req.Tags {
+		if k == "" || k == tagKey {
+			continue
+		}
 		tags[k] = to.Ptr(v)
 	}
 
@@ -130,6 +140,17 @@ func (p *AzureProvider) CreateVM(ctx context.Context, req *provider.CreateVMRequ
 		},
 		Tags: tags,
 	}
+	// From this point on, every failure has to give back what was built: a
+	// public IP and a NIC are billable resources in their own right, and a
+	// failed create that leaves them behind is invisible to every reaper (they
+	// work off the VM list).
+	created := false
+	defer func() {
+		if !created {
+			p.rollbackCreate(vmName)
+		}
+	}()
+
 	pipPoller, err := p.pipClient.BeginCreateOrUpdate(ctx, p.resourceGroup, pipName(vmName), pip, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create public IP: %w", err)
@@ -214,11 +235,32 @@ func (p *AzureProvider) CreateVM(ctx context.Context, req *provider.CreateVMRequ
 		CreatedAt:    time.Now(),
 	}
 
+	created = true
 	p.mu.Lock()
 	p.vms[vmName] = vmInfo
 	p.mu.Unlock()
 
 	return vmInfo, nil
+}
+
+// rollbackCreate tears down whatever a failed CreateVM had managed to build,
+// in the order Azure allows (VM -> NIC -> public IP). It uses its own context:
+// the caller's is usually already cancelled, which is why the create failed.
+func (p *AzureProvider) rollbackCreate(vmName string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	// The VM may exist even if its poller failed; deleting a non-existent one
+	// errors and is ignored.
+	if poller, err := p.vmClient.BeginDelete(ctx, p.resourceGroup, vmName, nil); err == nil {
+		_, _ = poller.PollUntilDone(ctx, nil)
+	}
+	if poller, err := p.nicClient.BeginDelete(ctx, p.resourceGroup, nicName(vmName), nil); err == nil {
+		_, _ = poller.PollUntilDone(ctx, nil)
+	}
+	if poller, err := p.pipClient.BeginDelete(ctx, p.resourceGroup, pipName(vmName), nil); err == nil {
+		_, _ = poller.PollUntilDone(ctx, nil)
+	}
 }
 
 // imageReference builds an ImageReference from either a full image resource ID
@@ -249,6 +291,10 @@ func imageReference(image string) *armcompute.ImageReference {
 func osDisk(dc *provider.DiskConfig) *armcompute.OSDisk {
 	disk := &armcompute.OSDisk{
 		CreateOption: to.Ptr(armcompute.DiskCreateOptionTypesFromImage),
+		// Without this Azure keeps the managed OS disk after the VM is deleted,
+		// and a managed disk bills monthly. Every destroyed sandbox used to
+		// leave one behind.
+		DeleteOption: to.Ptr(armcompute.DiskDeleteOptionTypesDelete),
 		ManagedDisk: &armcompute.ManagedDiskParameters{
 			StorageAccountType: to.Ptr(armcompute.StorageAccountTypesStandardSSDLRS),
 		},
@@ -328,6 +374,14 @@ func generateAdminPassword() string {
 func (p *AzureProvider) DeleteVM(ctx context.Context, vmID string) error {
 	vmPoller, err := p.vmClient.BeginDelete(ctx, p.resourceGroup, vmID, nil)
 	if err != nil {
+		// Already gone is the outcome the caller wanted; orphan cleanup and
+		// retried deletes reported it as a failure otherwise.
+		if isAzureNotFound(err) {
+			p.mu.Lock()
+			delete(p.vms, vmID)
+			p.mu.Unlock()
+			return nil
+		}
 		return fmt.Errorf("failed to delete VM: %w", err)
 	}
 	if _, err := vmPoller.PollUntilDone(ctx, nil); err != nil {
@@ -442,7 +496,10 @@ func (p *AzureProvider) ExecuteCommand(ctx context.Context, vmID, command string
 		defer cancel()
 	}
 
-	script := command + "\n" + fmt.Sprintf(`printf '%s%%s\n' "$?"`, rcSentinel)
+	// The command runs in a subshell so an explicit `exit 1` (the bootstrap
+	// scripts do this) ends the subshell, not the wrapper: the sentinel is
+	// still printed with the subshell's status.
+	script := "(\n" + command + "\n)\n" + fmt.Sprintf(`printf '%s%%s\n' "$?"`, rcSentinel)
 	params := armcompute.RunCommandInput{
 		CommandID: to.Ptr("RunShellScript"),
 		Script:    []*string{to.Ptr(script)},
@@ -488,11 +545,13 @@ func parseRunCommandOutput(statuses []*armcompute.InstanceViewStatus) (stdout, s
 
 // extractExitCode finds the sentinel line emitted by the wrapped script,
 // returns the remaining stdout with that line removed, and the parsed exit
-// code. If the sentinel is absent (unexpected), exit code 0 is assumed.
+// code. A missing sentinel means the wrapper did not run to completion, and
+// the only safe reading is failure: assuming 0 reported a Docker install that
+// aborted as a success.
 func extractExitCode(stdout string) (string, int) {
 	lines := strings.Split(stdout, "\n")
 	kept := make([]string, 0, len(lines))
-	exitCode := 0
+	exitCode := 1
 	for _, line := range lines {
 		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), rcSentinel); ok {
 			if n, err := parseInt(strings.TrimSpace(rest)); err == nil {
@@ -589,15 +648,34 @@ func (p *AzureProvider) GetDefaultImage(ctx context.Context, region string) (str
 }
 
 // Cleanup deletes all SandrPod-managed VMs.
+// Cleanup deletes every SandrPod-managed VM in the resource group.
+//
+// It is not scoped to a workspace, so a destructive, all-tenant sweep is
+// opt-in — set SANDRPOD_AZURE_ALLOW_CLEANUP=1 to arm it (the AWS, Aliyun and
+// Tencent drivers have the same gate).
 func (p *AzureProvider) Cleanup(ctx context.Context) error {
+	if os.Getenv("SANDRPOD_AZURE_ALLOW_CLEANUP") != "1" {
+		return fmt.Errorf("azure Cleanup deletes every SandrPod-managed VM in resource group %q regardless of workspace; "+
+			"set SANDRPOD_AZURE_ALLOW_CLEANUP=1 to confirm that is what you want", p.resourceGroup)
+	}
 	vms, err := p.ListVMs(ctx)
 	if err != nil {
 		return err
 	}
+	log.Printf("[azure] Cleanup: deleting %d SandrPod VM(s) in %s", len(vms), p.resourceGroup)
 	for _, vm := range vms {
 		if err := p.DeleteVM(ctx, vm.ID); err != nil {
-			fmt.Printf("failed to delete VM %s: %v\n", vm.ID, err)
+			log.Printf("[azure] Cleanup: failed to delete VM %s: %v", vm.ID, err)
 		}
 	}
 	return nil
+}
+
+// isAzureNotFound reports a 404 from the Azure API.
+func isAzureNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) {
+		return false
+	}
+	return respErr.StatusCode == http.StatusNotFound
 }

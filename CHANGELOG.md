@@ -35,6 +35,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Fixed
 
+- **The remaining five cloud drivers: a false success, a cross-zone orphan, and
+  leaked billable resources.** From the final provider review:
+
+  - Azure Run Command reported a failed bootstrap as success. The exit-code
+    sentinel was appended after the command, so an explicit `exit 1` skipped
+    it — and a missing sentinel was read as 0. The command runs in a subshell
+    now, and a missing sentinel means failure.
+  - Azure leaked a monthly-billed managed OS disk for every VM ever deleted
+    (`DeleteOption: Delete` is set), and a create that failed after building
+    the public IP/NIC left both behind; it now rolls them back (VM → NIC →
+    public IP) with its own context.
+  - GCP had the same cross-zone hole as Aliyun: `CreateVM` used the request's
+    zone while every other call used the configured one, so an instance in
+    another zone could not be health-checked, reached, or deleted. It is
+    refused now, like the other drivers.
+  - Oracle picked the newest Ubuntu image with no shape filter — an arm64
+    (Ampere) or GPU image fails to boot on an x86 shape — and re-queried with
+    the shape's compatible images; its agent-command poll swallowed every error
+    (including 401/403) into a five-minute timeout.
+  - All five drivers (GCP, Azure, DigitalOcean, Hetzner, Oracle) protect the
+    ownership tag/label from `req.Tags` (GCP/Hetzner sanitize the key, so
+    "SandrPod" could collide with the marker and untag the VM out of every
+    list); `Cleanup` is opt-in (`SANDRPOD_{GCP,AZURE,DIGITALOCEAN,HETZNER,ORACLE}_ALLOW_CLEANUP=1`)
+    like the other drivers'; and deleting an already-gone VM is a success
+    rather than an error.
+  - GCP remote execution now uses the shared `sshexec` helper instead of its
+    own copy: keys can persist across a control-plane restart
+    (`SANDRPOD_SSH_KEY_DIR`), and the dial respects the caller's context.
+
 - **Cloud providers: orphan billing, missed failures, and zombie alerts.** From
   the same provider review:
 

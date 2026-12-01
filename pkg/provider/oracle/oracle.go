@@ -11,7 +11,8 @@ package oracle
 import (
 	"context"
 	"fmt"
-	"maps"
+	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -134,7 +135,7 @@ func (p *OracleProvider) CreateVM(ctx context.Context, req *provider.CreateVMReq
 	}
 	imageID := req.ImageID
 	if imageID == "" {
-		resolved, err := p.GetDefaultImage(ctx, p.region)
+		resolved, err := p.defaultImageForShape(ctx, p.region, req.InstanceType)
 		if err != nil {
 			return nil, fmt.Errorf("no image specified and default image lookup failed: %w", err)
 		}
@@ -153,7 +154,14 @@ func (p *OracleProvider) CreateVM(ctx context.Context, req *provider.CreateVMReq
 		},
 		FreeformTags: map[string]string{tagKey: "true"},
 	}
-	maps.Copy(details.FreeformTags, req.Tags)
+	// A caller tag must not untag the instance out of ListVMs and the cloud
+	// sweep ("sandrpod": "false" would orphan it).
+	for k, v := range req.Tags {
+		if k == "" || k == tagKey {
+			continue
+		}
+		details.FreeformTags[k] = v
+	}
 	// Flex shapes require a shape config.
 	if strings.Contains(strings.ToLower(req.InstanceType), "flex") {
 		ocpus, gb := flexDefaultOcpus, flexDefaultGB
@@ -248,6 +256,14 @@ func (p *OracleProvider) DeleteVM(ctx context.Context, vmID string) error {
 		PreserveBootVolume: common.Bool(false),
 	})
 	if err != nil {
+		// Already gone is the outcome the caller wanted; orphan cleanup and
+		// retried deletes reported it as a failure otherwise.
+		if isOCIErrorStatus(err, 404) {
+			p.mu.Lock()
+			delete(p.vms, vmID)
+			p.mu.Unlock()
+			return nil
+		}
 		return fmt.Errorf("failed to terminate instance: %w", err)
 	}
 	p.mu.Lock()
@@ -381,7 +397,13 @@ func (p *OracleProvider) ExecuteCommand(ctx context.Context, vmID, command strin
 			InstanceId:             common.String(vmID),
 		})
 		if err != nil {
-			continue
+			// Only transient errors (agent still registering, throttling, 5xx)
+			// are worth polling through. Swallowing 401/403 turned a broken
+			// credential into a five-minute "timeout".
+			if isRetryableAgentErr(err) {
+				continue
+			}
+			return nil, fmt.Errorf("get command execution %s on %s: %w", commandID, vmID, err)
 		}
 		if !agentTerminalStates[exec.LifecycleState] {
 			continue
@@ -486,16 +508,33 @@ func (p *OracleProvider) ListInstanceTypes(ctx context.Context, region string) (
 }
 
 // GetDefaultImage returns the newest Canonical Ubuntu 22.04 image OCID in the
-// compartment.
+// compartment, without a shape filter.
 func (p *OracleProvider) GetDefaultImage(ctx context.Context, region string) (string, error) {
-	resp, err := p.compute.ListImages(ctx, core.ListImagesRequest{
+	return p.defaultImageForShape(ctx, region, "")
+}
+
+// defaultImageForShape lists images compatible with shape. OCI keeps an
+// architecture-specific image per shape (Ampere A1 is arm64, GPU shapes need
+// their own driver build), so an unfiltered "newest" can be an image the chosen
+// shape cannot boot. An empty shape keeps the old behaviour; if the filtered
+// list is empty the unfiltered one is used, so a custom image list is not
+// turned into a hard failure.
+func (p *OracleProvider) defaultImageForShape(ctx context.Context, region, shape string) (string, error) {
+	req := core.ListImagesRequest{
 		CompartmentId:          common.String(p.compartmentID),
 		OperatingSystem:        common.String("Canonical Ubuntu"),
 		OperatingSystemVersion: common.String("22.04"),
 		SortBy:                 core.ListImagesSortByTimecreated,
-	})
+	}
+	if shape != "" {
+		req.Shape = common.String(shape)
+	}
+	resp, err := p.compute.ListImages(ctx, req)
 	if err != nil {
 		return "", fmt.Errorf("failed to list images: %w", err)
+	}
+	if (len(resp.Items) == 0 || resp.Items[0].Id == nil) && shape != "" {
+		return p.defaultImageForShape(ctx, region, "")
 	}
 	if len(resp.Items) == 0 || resp.Items[0].Id == nil {
 		return "", fmt.Errorf("no Canonical Ubuntu 22.04 image found")
@@ -505,15 +544,32 @@ func (p *OracleProvider) GetDefaultImage(ctx context.Context, region string) (st
 }
 
 // Cleanup deletes all SandrPod-managed instances.
+// Cleanup deletes every SandrPod-managed instance in the compartment.
+//
+// It is not scoped to a workspace, so a destructive, all-tenant sweep is
+// opt-in — set SANDRPOD_ORACLE_ALLOW_CLEANUP=1 to arm it (the AWS, Aliyun and
+// Tencent drivers have the same gate).
 func (p *OracleProvider) Cleanup(ctx context.Context) error {
+	if os.Getenv("SANDRPOD_ORACLE_ALLOW_CLEANUP") != "1" {
+		return fmt.Errorf("oracle Cleanup deletes every SandrPod-managed instance in compartment %q regardless of workspace; "+
+			"set SANDRPOD_ORACLE_ALLOW_CLEANUP=1 to confirm that is what you want", p.compartmentID)
+	}
 	vms, err := p.ListVMs(ctx)
 	if err != nil {
 		return err
 	}
+	log.Printf("[oracle] Cleanup: terminating %d SandrPod instance(s) in %s", len(vms), p.compartmentID)
 	for _, vm := range vms {
 		if err := p.DeleteVM(ctx, vm.ID); err != nil {
-			fmt.Printf("failed to delete instance %s: %v\n", vm.ID, err)
+			log.Printf("[oracle] Cleanup: failed to delete instance %s: %v", vm.ID, err)
 		}
 	}
 	return nil
+}
+
+// isOCIErrorStatus reports whether err is a service error with the given HTTP
+// status code.
+func isOCIErrorStatus(err error, status int) bool {
+	svcErr, ok := common.IsServiceError(err)
+	return ok && svcErr.GetHTTPStatusCode() == status
 }

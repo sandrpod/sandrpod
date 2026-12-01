@@ -10,6 +10,9 @@ package digitalocean
 import (
 	"context"
 	"fmt"
+	"log"
+	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -221,7 +224,18 @@ func (p *DOProvider) DeleteVM(ctx context.Context, vmID string) error {
 	if err != nil {
 		return fmt.Errorf("invalid droplet id %q: %w", vmID, err)
 	}
-	if _, err := p.client.Droplets.Delete(ctx, id); err != nil {
+	resp, err := p.client.Droplets.Delete(ctx, id)
+	if err != nil {
+		// Already gone is the outcome the caller wanted; orphan cleanup and
+		// retried deletes reported it as a failure otherwise.
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			p.mu.Lock()
+			delete(p.vms, vmID)
+			delete(p.sshKeys, vmID)
+			p.mu.Unlock()
+			p.keys.Delete("digitalocean", vmID)
+			return nil
+		}
 		return fmt.Errorf("failed to delete droplet: %w", err)
 	}
 	p.mu.Lock()
@@ -368,14 +382,24 @@ func (p *DOProvider) GetDefaultImage(ctx context.Context, region string) (string
 }
 
 // Cleanup deletes all SandrPod-managed droplets.
+// Cleanup deletes every SandrPod-tagged droplet.
+//
+// It is not scoped to a workspace, so a destructive, all-tenant sweep is
+// opt-in — set SANDRPOD_DIGITALOCEAN_ALLOW_CLEANUP=1 to arm it (the AWS,
+// Aliyun and Tencent drivers have the same gate).
 func (p *DOProvider) Cleanup(ctx context.Context) error {
+	if os.Getenv("SANDRPOD_DIGITALOCEAN_ALLOW_CLEANUP") != "1" {
+		return fmt.Errorf("digitalocean Cleanup deletes every SandrPod-managed droplet regardless of workspace; " +
+			"set SANDRPOD_DIGITALOCEAN_ALLOW_CLEANUP=1 to confirm that is what you want")
+	}
 	vms, err := p.ListVMs(ctx)
 	if err != nil {
 		return err
 	}
+	log.Printf("[digitalocean] Cleanup: deleting %d SandrPod droplet(s)", len(vms))
 	for _, vm := range vms {
 		if err := p.DeleteVM(ctx, vm.ID); err != nil {
-			fmt.Printf("failed to delete droplet %s: %v\n", vm.ID, err)
+			log.Printf("[digitalocean] Cleanup: failed to delete droplet %s: %v", vm.ID, err)
 		}
 	}
 	return nil

@@ -5,17 +5,25 @@ package gcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log"
+	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	compute "cloud.google.com/go/compute/apiv1"
 	"cloud.google.com/go/compute/apiv1/computepb"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/sandrpod/sandrpod/pkg/provider"
+	"github.com/sandrpod/sandrpod/pkg/provider/sshexec"
 )
 
 // labelKey is the GCP label used to mark and later find SandrPod VMs. GCP label
@@ -44,11 +52,11 @@ type GCPProvider struct {
 
 	mu  sync.RWMutex
 	vms map[string]*provider.VMInfo
-	// sshCreds holds the per-VM ephemeral SSH key generated at CreateVM time,
-	// keyed by instance name. ExecuteCommand needs it to connect. It lives only
-	// in-process, which is fine: CreateVM -> bootstrap all happen in one
-	// scheduler run.
+	// sshCreds holds the per-VM SSH identity generated at CreateVM time, keyed
+	// by instance name. keys persists the private half so a control-plane
+	// restart can still reach VMs it provisioned (SANDRPOD_SSH_KEY_DIR).
 	sshCreds map[string]*sshCred
+	keys     *sshexec.KeyStore
 }
 
 // NewGCPProvider creates a GCP provider from the given configuration.
@@ -57,6 +65,11 @@ func NewGCPProvider(cfg *Config) (*GCPProvider, error) {
 	var opts []option.ClientOption
 	if cfg.CredentialsFile != "" {
 		opts = append(opts, option.WithCredentialsFile(cfg.CredentialsFile))
+	}
+
+	keys, err := sshexec.NewKeyStore(cfg.SSHKeyDir)
+	if err != nil {
+		return nil, err
 	}
 
 	instances, err := compute.NewInstancesRESTClient(ctx, opts...)
@@ -77,6 +90,7 @@ func NewGCPProvider(cfg *Config) (*GCPProvider, error) {
 		images:        images,
 		vms:           make(map[string]*provider.VMInfo),
 		sshCreds:      make(map[string]*sshCred),
+		keys:          keys,
 	}, nil
 }
 
@@ -145,6 +159,19 @@ func mapInstanceToVM(inst *computepb.Instance) *provider.VMInfo {
 	return info
 }
 
+// checkZone refuses a request naming a zone other than the one this provider's
+// clients are bound to. Every other call (get, delete, list, execute) uses
+// p.zone, so an instance created elsewhere could not be health-checked,
+// connected to, or even deleted — and the cloud sweep never listed it.
+func (p *GCPProvider) checkZone(zone string) error {
+	if zone == "" || p.zone == "" || zone == p.zone {
+		return nil
+	}
+	return fmt.Errorf("provider \"gcp\" is configured for zone %q but the request names %q: "+
+		"one provider instance serves one zone (set GCP_ZONE, or run another control plane per zone)",
+		p.zone, zone)
+}
+
 // createVMIPPollTimeout bounds how long CreateVM waits for the instance to
 // report a public IP after the insert operation completes.
 const createVMIPPollTimeout = 90 * time.Second
@@ -153,6 +180,9 @@ const createVMIPPollTimeout = 90 * time.Second
 // (injected via metadata), then returns once its public IP is known. The
 // scheduler uses PublicIP to bootstrap Poder over SSH.
 func (p *GCPProvider) CreateVM(ctx context.Context, req *provider.CreateVMRequest) (*provider.VMInfo, error) {
+	if err := p.checkZone(req.Region); err != nil {
+		return nil, err
+	}
 	zone := req.Region // GCP is zonal; the scheduler's "region" is a zone here
 	if zone == "" {
 		zone = p.zone
@@ -161,7 +191,7 @@ func (p *GCPProvider) CreateVM(ctx context.Context, req *provider.CreateVMReques
 
 	// Ephemeral SSH key: public half goes into instance metadata, private half
 	// is held in-process for ExecuteCommand.
-	signer, authorizedKey, err := generateSSHKey(p.adminUsername)
+	signer, authorizedKey, priv, err := sshexec.GenerateEd25519Key("sandrpod-" + p.adminUsername)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate ssh key: %w", err)
 	}
@@ -228,6 +258,11 @@ func (p *GCPProvider) CreateVM(ctx context.Context, req *provider.CreateVMReques
 	}
 
 	// Record the SSH credential before returning so ExecuteCommand can find it.
+	if err := p.keys.Save("gcp", name, priv); err != nil {
+		// Not fatal: the key works in this process, it just will not survive a
+		// restart.
+		log.Printf("[gcp] persist ssh key for %s: %v", name, err)
+	}
 	p.mu.Lock()
 	p.sshCreds[name] = &sshCred{user: p.adminUsername, signer: signer}
 	p.mu.Unlock()
@@ -282,9 +317,12 @@ func buildLabels(tags map[string]string) map[string]string {
 	labels := map[string]string{labelKey: "true"}
 	for k, v := range tags {
 		sk, sv := sanitizeLabel(k), sanitizeLabel(v)
-		if sk != "" && sv != "" {
-			labels[sk] = sv
+		// "SandrPod" sanitizes to the reserved key: a caller tag must not be
+		// able to untag the VM out of ListVMs and the cloud sweep.
+		if sk == "" || sv == "" || sk == labelKey {
+			continue
 		}
+		labels[sk] = sv
 	}
 	return labels
 }
@@ -313,6 +351,16 @@ func (p *GCPProvider) DeleteVM(ctx context.Context, vmID string) error {
 		Project: p.project, Zone: p.zone, Instance: vmID,
 	})
 	if err != nil {
+		// Already gone is the outcome the caller wanted; orphan cleanup and
+		// retried deletes reported it as a failure otherwise.
+		if isGCPNotFound(err) {
+			p.mu.Lock()
+			delete(p.vms, vmID)
+			delete(p.sshCreds, vmID)
+			p.mu.Unlock()
+			p.keys.Delete("gcp", vmID)
+			return nil
+		}
 		return fmt.Errorf("failed to delete instance: %w", err)
 	}
 	if err := op.Wait(ctx); err != nil {
@@ -323,6 +371,7 @@ func (p *GCPProvider) DeleteVM(ctx context.Context, vmID string) error {
 	delete(p.vms, vmID)
 	delete(p.sshCreds, vmID)
 	p.mu.Unlock()
+	p.keys.Delete("gcp", vmID)
 	return nil
 }
 
@@ -436,15 +485,38 @@ func (p *GCPProvider) GetDefaultImage(ctx context.Context, region string) (strin
 }
 
 // Cleanup deletes all SandrPod-managed VMs.
+// Cleanup deletes every SandrPod-labelled instance in the configured zone.
+//
+// It is not scoped to a workspace, so a destructive, all-tenant sweep is
+// opt-in — set SANDRPOD_GCP_ALLOW_CLEANUP=1 to arm it (the AWS, Aliyun and
+// Tencent drivers have the same gate).
 func (p *GCPProvider) Cleanup(ctx context.Context) error {
+	if os.Getenv("SANDRPOD_GCP_ALLOW_CLEANUP") != "1" {
+		return fmt.Errorf("gcp Cleanup deletes every SandrPod-managed instance in zone %q regardless of workspace; "+
+			"set SANDRPOD_GCP_ALLOW_CLEANUP=1 to confirm that is what you want", p.zone)
+	}
 	vms, err := p.ListVMs(ctx)
 	if err != nil {
 		return err
 	}
+	log.Printf("[gcp] Cleanup: deleting %d SandrPod instance(s) in %s", len(vms), p.zone)
 	for _, vm := range vms {
 		if err := p.DeleteVM(ctx, vm.ID); err != nil {
-			fmt.Printf("failed to delete VM %s: %v\n", vm.ID, err)
+			log.Printf("[gcp] Cleanup: failed to delete VM %s: %v", vm.ID, err)
 		}
 	}
 	return nil
+}
+
+// isGCPNotFound reports a 404 from the Compute API (REST GAPIC errors carry the
+// gRPC code, and the LRO poller wraps a googleapi.Error).
+func isGCPNotFound(err error) bool {
+	if s, ok := status.FromError(err); ok && s.Code() == codes.NotFound {
+		return true
+	}
+	var apiErr *googleapi.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == http.StatusNotFound
+	}
+	return false
 }

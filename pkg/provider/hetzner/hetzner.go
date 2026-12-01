@@ -10,6 +10,8 @@ package hetzner
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,9 +142,13 @@ func (p *HetznerProvider) CreateVM(ctx context.Context, req *provider.CreateVMRe
 
 	labels := map[string]string{labelKey: "true"}
 	for k, v := range req.Tags {
-		if sk, sv := sanitizeLabel(k), sanitizeLabel(v); sk != "" && sv != "" {
-			labels[sk] = sv
+		sk, sv := sanitizeLabel(k), sanitizeLabel(v)
+		// "SandrPod" sanitizes to the reserved key: a caller tag must not be
+		// able to untag the server out of ListVMs and the cloud sweep.
+		if sk == "" || sv == "" || sk == labelKey {
+			continue
 		}
+		labels[sk] = sv
 	}
 
 	result, _, err := p.client.Server.Create(ctx, hcloud.ServerCreateOpts{
@@ -210,6 +216,16 @@ func (p *HetznerProvider) DeleteVM(ctx context.Context, vmID string) error {
 		return fmt.Errorf("invalid server id %q: %w", vmID, err)
 	}
 	if _, _, err := p.client.Server.DeleteWithResult(ctx, &hcloud.Server{ID: id}); err != nil {
+		// Already gone is the outcome the caller wanted; orphan cleanup and
+		// retried deletes reported it as a failure otherwise.
+		if hcloud.IsError(err, hcloud.ErrorCodeNotFound) {
+			p.mu.Lock()
+			delete(p.vms, vmID)
+			delete(p.sshKeys, vmID)
+			p.mu.Unlock()
+			p.keys.Delete("hetzner", vmID)
+			return nil
+		}
 		return fmt.Errorf("failed to delete server: %w", err)
 	}
 	p.mu.Lock()
@@ -346,14 +362,24 @@ func (p *HetznerProvider) GetDefaultImage(ctx context.Context, region string) (s
 }
 
 // Cleanup deletes all SandrPod-managed servers.
+// Cleanup deletes every SandrPod-labelled server.
+//
+// It is not scoped to a workspace, so a destructive, all-tenant sweep is
+// opt-in — set SANDRPOD_HETZNER_ALLOW_CLEANUP=1 to arm it (the AWS, Aliyun and
+// Tencent drivers have the same gate).
 func (p *HetznerProvider) Cleanup(ctx context.Context) error {
+	if os.Getenv("SANDRPOD_HETZNER_ALLOW_CLEANUP") != "1" {
+		return fmt.Errorf("hetzner Cleanup deletes every SandrPod-managed server regardless of workspace; " +
+			"set SANDRPOD_HETZNER_ALLOW_CLEANUP=1 to confirm that is what you want")
+	}
 	vms, err := p.ListVMs(ctx)
 	if err != nil {
 		return err
 	}
+	log.Printf("[hetzner] Cleanup: deleting %d SandrPod server(s)", len(vms))
 	for _, vm := range vms {
 		if err := p.DeleteVM(ctx, vm.ID); err != nil {
-			fmt.Printf("failed to delete server %s: %v\n", vm.ID, err)
+			log.Printf("[hetzner] Cleanup: failed to delete server %s: %v", vm.ID, err)
 		}
 	}
 	return nil

@@ -89,10 +89,12 @@ func TestExtractExitCode(t *testing.T) {
 			wantCode: 127,
 		},
 		{
-			name:     "no sentinel assumes zero",
+			// A missing sentinel means the wrapper never ran to completion —
+			// returning 0 here reported an aborted Docker install as success.
+			name:     "no sentinel is a failure",
 			in:       "plain output",
 			wantOut:  "plain output",
-			wantCode: 0,
+			wantCode: 1,
 		},
 		{
 			name:     "sentinel only",
