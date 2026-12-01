@@ -3025,8 +3025,28 @@ func isPlatformBearer(v string, isPlatform func(string) bool) bool {
 // into a sandbox.
 func platformCredentialCheck(cfg Config) func(string) bool {
 	return func(tok string) bool {
-		_, ok := resolveToken(cfg, tok)
-		return ok
+		if tok == "" {
+			return false
+		}
+		if _, ok := resolveToken(cfg, tok); ok {
+			return true
+		}
+		// An embedding build supplies its own scheme, which resolveToken knows
+		// nothing about. Ask it the one question that matters — "would this
+		// Authorization value authenticate?" — with a synthetic request carrying
+		// exactly that header. Requiring a named identity keeps a permissive
+		// scheme (open mode returns an empty Identity) from swallowing the
+		// sandbox's own MCP token, which must reach the bridge.
+		if cfg.Authenticator == nil {
+			return false
+		}
+		probe := &http.Request{
+			Method: http.MethodGet,
+			URL:    &url.URL{},
+			Header: http.Header{"Authorization": []string{"Bearer " + tok}},
+		}
+		id, err := cfg.Authenticator.Authenticate(probe)
+		return err == nil && id.Name != ""
 	}
 }
 

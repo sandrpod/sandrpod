@@ -24,7 +24,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
     by the (semi-trusted) end user in employee-PC mode, so a forwarded platform
     credential is one they can replay against the control plane. Both strip the
     platform credentials; the streaming proxy keeps only a Bearer that is *not*
-    a platform credential (the MCP token the in-sandbox bridge needs).
+    a platform credential (the MCP token the in-sandbox bridge needs). An
+    embedding build's own credential scheme is consulted too, so its bearer is
+    not mistaken for the sandbox's.
+  - The MCP surface spliced tool-supplied sandbox and context names into REST
+    paths with escaping alone. `url.PathEscape` leaves `.` and `..` unchanged
+    and the mux cleans the path before routing, so `sandbox: ".."` addressed a
+    different route; such names are refused. The exec tool's `?sandbox=` is
+    query-escaped like every other query value (a `+` or `&` in a name
+    otherwise changed the request).
 
 ### Fixed
 

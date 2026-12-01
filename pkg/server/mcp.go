@@ -216,7 +216,7 @@ func builtinMCPTools() []mcpTool {
 				if lang == "" {
 					lang = "bash"
 				}
-				return http.MethodPost, "/api/v1/sandboxes/execute?sandbox=" + pathSeg(strArg(a, "sandbox")),
+				return http.MethodPost, "/api/v1/sandboxes/execute?sandbox=" + queryVal(strArg(a, "sandbox")),
 					map[string]any{"code": strArg(a, "code"), "language": lang, "timeout": floatArg(a, "timeout", 60)}, nil
 			},
 		},
@@ -548,6 +548,14 @@ func (h *mcpHandler) callTool(w http.ResponseWriter, r *http.Request, req mcpReq
 		inner.URL.Path = path[:i]
 		inner.URL.RawQuery = path[i+1:]
 	}
+	// A "." or ".." name survives url.PathEscape (the dots are unreserved), and
+	// the mux cleans the path before routing — so it would address a different
+	// route instead of the sandbox. Refuse it explicitly.
+	if hasDotSegment(inner.URL.Path) {
+		writeRPC(w, mcpResponse{JSONRPC: "2.0", ID: req.ID, Error: &mcpError{
+			Code: rpcInvalidParams, Message: "sandbox and context names must not be '.' or '..'"}})
+		return
+	}
 	inner.RequestURI = path
 	if raw, ok := body.(*mcpRawBody); ok {
 		inner.Body = io.NopCloser(bytes.NewReader(raw.data))
@@ -596,6 +604,18 @@ func pathSeg(s string) string { return url.PathEscape(strings.TrimSpace(s)) }
 // queryVal escapes a query-string value (a file path, an image reference).
 // "&", "#", "+" and "%" in a filename otherwise truncate or rewrite it.
 func queryVal(s string) string { return url.QueryEscape(strings.TrimSpace(s)) }
+
+// hasDotSegment reports whether p has a "." or ".." segment — the only escape
+// hatch PathEscape leaves open (dots are unreserved). net/http cleans a path
+// before routing, so a spliced-in ".." walks out of the route it addresses.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
 
 func strArg(a map[string]any, k string) string {
 	if v, ok := a[k].(string); ok {
@@ -756,6 +776,9 @@ func (h *mcpHandler) deleteCachedSession(key mcpSessionKey) {
 // agent routing apply unchanged). Reuses a cached Mcp-Session-Id per
 // (caller, sandbox) and transparently re-initializes once if the session expired.
 func (h *mcpHandler) forwardSandboxMCP(r *http.Request, sandbox, mcpToken, method string, params map[string]any) (map[string]any, string) {
+	if hasDotSegment(sandbox) {
+		return nil, "invalid sandbox name"
+	}
 	path := "/api/v1/sandboxes/" + pathSeg(sandbox) + "/mcp"
 
 	post := func(payload map[string]any, session string) *captureWriter {

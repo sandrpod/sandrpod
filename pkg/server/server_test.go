@@ -364,3 +364,29 @@ func TestDropPlatformAuthorization(t *testing.T) {
 		t.Fatalf("lowercase bearer scheme bypassed the check: %q", got)
 	}
 }
+
+// embeddingAuthenticator stands in for a host program's own credential scheme.
+type embeddingAuthenticator struct{ token string }
+
+func (a embeddingAuthenticator) Authenticate(r *http.Request) (Identity, error) {
+	if r.Header.Get("Authorization") == "Bearer "+a.token {
+		return Identity{Name: "embed-user", Role: RoleUser}, nil
+	}
+	return Identity{}, ErrUnauthenticated
+}
+
+// The built-in resolver knows nothing about an embedding build's scheme; the
+// check must ask the configured authenticator, or that build's platform bearer
+// is forwarded into the sandbox.
+func TestPlatformCredentialCheckCustomAuthenticator(t *testing.T) {
+	check := platformCredentialCheck(Config{Authenticator: embeddingAuthenticator{token: "embed-token"}})
+	if !check("embed-token") {
+		t.Fatal("a custom scheme's credential was not recognised")
+	}
+	if check("mcp-token-xyz") {
+		t.Fatal("an unrelated bearer was treated as a platform credential")
+	}
+	if check("") {
+		t.Fatal("the empty token was treated as a platform credential")
+	}
+}

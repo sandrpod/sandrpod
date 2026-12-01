@@ -370,3 +370,18 @@ func TestMCPSandboxMCPListAndCall(t *testing.T) {
 		t.Fatalf("expected isError=true for missing sandbox, got %v", missRes)
 	}
 }
+
+// Dots are unreserved, so PathEscape leaves ".." intact and the mux would clean
+// the spliced path into a different route. Such a name is refused.
+func TestHasDotSegment(t *testing.T) {
+	for _, p := range []string{"/api/v1/sandboxes/../start", "/api/v1/sandboxes/./start", "..", "."} {
+		if !hasDotSegment(p) {
+			t.Errorf("%q was not detected as a traversal", p)
+		}
+	}
+	for _, p := range []string{"/api/v1/sandboxes/a..b/start", "/api/v1/sandboxes/v1.2/start", ""} {
+		if hasDotSegment(p) {
+			t.Errorf("%q was falsely rejected", p)
+		}
+	}
+}
