@@ -19,8 +19,14 @@ func TestShouldReapSandbox(t *testing.T) {
 		want bool
 	}{
 		{"idle running is reaped", podpkg.SandboxInfo{State: podpkg.StateRunning, LastActivity: old}, true},
-		{"idle stopped is reaped", podpkg.SandboxInfo{State: podpkg.StateStopped, LastActivity: old}, true},
-		{"idle error is reaped", podpkg.SandboxInfo{State: podpkg.StateError, LastActivity: old}, true},
+		// A stopped sandbox has no resources left to release; its lifecycle is
+		// the retention window (deleted there when one is configured), not the
+		// idle-stop path. Re-stopping it was an HTTP call and a log line a
+		// minute, forever.
+		{"idle stopped is left to retention", podpkg.SandboxInfo{State: podpkg.StateStopped, LastActivity: old}, false},
+		// ERROR is a verdict the create/teardown paths wrote; the idle reaper
+		// must not overwrite it with STOPPED.
+		{"idle error is not reaped", podpkg.SandboxInfo{State: podpkg.StateError, LastActivity: old}, false},
 		{"active running survives", podpkg.SandboxInfo{State: podpkg.StateRunning, LastActivity: fresh}, false},
 		{"pending is never reaped", podpkg.SandboxInfo{State: podpkg.StatePending, LastActivity: old}, false},
 		{"direct agent is never reaped", podpkg.SandboxInfo{State: podpkg.StateRunning, ProxyURL: "direct://x", LastActivity: old}, false},

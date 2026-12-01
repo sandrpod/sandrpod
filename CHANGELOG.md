@@ -10,6 +10,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Security
 
+- **Control plane: snapshots were fleet-readable, and credentials reached the
+  sandbox.** From a review of `pkg/server`:
+
+  - `GET /api/v1/snapshots` listed every snapshot on every online worker with no
+    ownership filter, and `DELETE` by tag removed it from every worker — so any
+    authenticated key could list and delete another tenant's image. Both are
+    scoped to the sandbox the image was committed from now (admin bypasses),
+    and a non-admin's delete is narrowed to the workers holding their own copy.
+  - `GET /api/v1/sandboxes/stream` replayed every request header into the
+    worker, including `X-Sandrpod-Token` and `Authorization`; the WebSocket
+    relay did the same with a raw request head. The worker binary is controlled
+    by the (semi-trusted) end user in employee-PC mode, so a forwarded platform
+    credential is one they can replay against the control plane. Both strip the
+    platform credentials; the streaming proxy keeps only a Bearer that is *not*
+    a platform credential (the MCP token the in-sandbox bridge needs).
+
+### Fixed
+
+- **Control plane: create/resume, GPU accounting and background loops.** From
+  the same review:
+
+  - `SandboxInfo.GPU` was never written on any create path and had no SQL
+    column, so the per-owner GPU quota counted zero forever and metering
+    reported every GPU sandbox as a CPU one. The field is written and persisted
+    (new `gpu` column, migrated in place), and a GPU create with **no** TTL no
+    longer skips the maximum-TTL clamp.
+  - The resumer rebuilt a sandbox record for a lost delivery but never stored
+    it; delivery is `pushCreateToPoder`, which only *updates*, so the container
+    started on the worker with nothing on the control plane naming it. The
+    rebuilt record is persisted first, and the peer-delivery budget matches the
+    five-minute container-create budget instead of two.
+  - `PATCH /api/v1/jobs/{id}` updated the sandbox row by its **display** name
+    instead of its routing key, silently missing every sandbox whose two names
+    differ. An async create whose record could not be written now fails its job
+    instead of leaving it PENDING for the resumer.
+  - `GET .../preview/{port}` ignored `SANDRPOD_E2B_DOMAIN` because the config
+    was assigned after the handler was built, and a deployment that issues only
+    DB tokens (no preview secret) refused every preview before it checked the
+    key. Both fixed; an invalid key is still refused.
+  - The idle reaper re-stopped STOPPED sandboxes every minute forever and
+    rewrote ERROR to STOPPED; it now only releases RUNNING ones. `New` and
+    `Main` each started the fleet reapers (one copy unstoppable), the direct
+    agent's disconnect was detected by a 5-second poll per agent instead of the
+    tunnel's own `Wait`, enrolment read the platform credential from the other
+    header than the authenticator did, the rate limiters' maps had no hard cap,
+    and the cloud sweeper's startup sleep ignored shutdown. All corrected.
+
+### Security
+
 - **Toolbox: three gate bypasses and a case-sensitive blacklist.** From a
   review of `pkg/toolbox`:
 

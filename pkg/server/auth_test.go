@@ -204,3 +204,33 @@ func TestAuthMiddleware_MapsAuthenticatorRefusals(t *testing.T) {
 type denyingAuthenticator struct{ err error }
 
 func (d denyingAuthenticator) Authenticate(*http.Request) (Identity, error) { return Identity{}, d.err }
+
+// A snapshot is a copy of a sandbox's filesystem: it is scoped like the sandbox
+// it was committed from, and an image whose source record is gone has no tenant
+// to scope it (admins only).
+func TestCanAccessSnapshot(t *testing.T) {
+	memory := store.NewMemoryStores()
+	_ = memory.Sandboxes.Add(&podpkg.SandboxInfo{Name: "sb-a", Owner: "workspace:alice"})
+	alice := Identity{Name: "workspace:alice", Role: RoleUser}
+	bob := Identity{Name: "workspace:bob", Role: RoleUser}
+	admin := Identity{Name: "root", Role: RoleAdmin}
+
+	if !canAccessSnapshot(alice, "sb-a", memory.Sandboxes) {
+		t.Fatal("the owner could not see a snapshot of her own sandbox")
+	}
+	if canAccessSnapshot(bob, "sb-a", memory.Sandboxes) {
+		t.Fatal("another tenant saw a snapshot of alice's sandbox")
+	}
+	if !canAccessSnapshot(admin, "sb-a", memory.Sandboxes) {
+		t.Fatal("an admin was refused")
+	}
+	if canAccessSnapshot(alice, "deleted-source", memory.Sandboxes) {
+		t.Fatal("an orphaned image was exposed to a non-admin")
+	}
+	if !canAccessSnapshot(admin, "deleted-source", memory.Sandboxes) {
+		t.Fatal("an admin could not see an orphaned image")
+	}
+	if canAccessSnapshot(Identity{}, "sb-a", memory.Sandboxes) {
+		t.Fatal("an identity-less caller was allowed")
+	}
+}

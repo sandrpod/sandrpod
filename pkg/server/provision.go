@@ -89,7 +89,12 @@ func deliverCreateToPeer(peerURL, token string, req *podpkg.CreateSandboxRequest
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	// The peer runs the same create path, whose container-create budget is five
+	// minutes (a cold worker has to unpack the image and build its egress
+	// network). A shorter budget here aborts a create that is still going well;
+	// the create then looks lost and the resumer retries it while the worker is
+	// still working on the first attempt.
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, peerURL+internalProvisionPath, bytes.NewReader(payload))
 	if err != nil {

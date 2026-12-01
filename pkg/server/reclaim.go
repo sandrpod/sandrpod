@@ -65,10 +65,13 @@ func shouldReapSandbox(sb *podpkg.SandboxInfo, now time.Time, ttl time.Duration)
 	if strings.HasPrefix(sb.ProxyURL, "direct://") {
 		return false
 	}
-	switch sb.State {
-	case podpkg.StateRunning, podpkg.StateStopped, podpkg.StateError:
-	default:
-		return false // PENDING/STARTING etc. are still provisioning
+	// Only a running sandbox has resources to release. STOPPED ones are already
+	// released (they are handled by the retention branch above; re-stopping
+	// them every minute was a log line and an HTTP call per sandbox, forever),
+	// and ERROR is a verdict other code wrote — overwriting it with STOPPED
+	// hides the failure the caller needs to see.
+	if sb.State != podpkg.StateRunning {
+		return false
 	}
 	// A per-sandbox TTL overrides the global default; with neither set the
 	// sandbox is never reaped.

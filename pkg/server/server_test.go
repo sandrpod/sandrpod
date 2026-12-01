@@ -335,3 +335,32 @@ type denyingAdmission struct{}
 func (denyingAdmission) Admit(context.Context, Identity, *podpkg.CreateSandboxRequest) error {
 	return errors.New("tenant is out of credit")
 }
+
+// The streaming proxy must not hand the sandbox the credential the caller
+// authenticated with, while still passing the per-sandbox MCP bearer through.
+func TestDropPlatformAuthorization(t *testing.T) {
+	cfg := Config{Token: "platform-token"}
+	check := platformCredentialCheck(cfg)
+
+	h := http.Header{}
+	h.Set("Authorization", "Bearer platform-token")
+	dropPlatformAuthorization(h, check)
+	if got := h.Get("Authorization"); got != "" {
+		t.Fatalf("platform credential forwarded into the sandbox: %q", got)
+	}
+
+	mcp := http.Header{}
+	mcp.Set("Authorization", "Bearer mcp-token-xyz")
+	dropPlatformAuthorization(mcp, check)
+	if got := mcp.Get("Authorization"); got != "Bearer mcp-token-xyz" {
+		t.Fatalf("the per-sandbox MCP bearer was dropped: %q", got)
+	}
+
+	// Case-insensitive scheme, as HTTP requires.
+	lower := http.Header{}
+	lower.Set("Authorization", "bearer platform-token")
+	dropPlatformAuthorization(lower, check)
+	if got := lower.Get("Authorization"); got != "" {
+		t.Fatalf("lowercase bearer scheme bypassed the check: %q", got)
+	}
+}

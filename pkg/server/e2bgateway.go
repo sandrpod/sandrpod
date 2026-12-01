@@ -129,7 +129,7 @@ func (d e2bDeps) portProxy(w http.ResponseWriter, r *http.Request, sandbox strin
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
-	proxyHTTPStreaming(t, r, target, w)
+	proxyHTTPStreaming(t, r, target, w, d.isPlatformCredential)
 	return true
 }
 

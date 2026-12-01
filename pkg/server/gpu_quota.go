@@ -84,11 +84,14 @@ func checkGPUQuota(q gpuQuota, req *podpkg.CreateSandboxRequest, owner string, e
 // an agent that asks for a day gets two hours and a warning in the log, instead
 // of a create that fails on a setting the agent did not choose deliberately.
 func clampGPUTTL(q gpuQuota, req *podpkg.CreateSandboxRequest) (clamped bool, from, to time.Duration) {
-	if req.GPU <= 0 || q.MaxTTL <= 0 || req.TTLSeconds <= 0 {
+	if req.GPU <= 0 || q.MaxTTL <= 0 {
 		return false, 0, 0
 	}
 	asked := time.Duration(req.TTLSeconds) * time.Second
-	if asked <= q.MaxTTL {
+	// "No TTL" is the longest TTL there is: a GPU sandbox that never idles out
+	// is the expensive case this cap exists for, and skipping it here made the
+	// default request (TTLSeconds unset) the one unbounded GPU sandbox.
+	if req.TTLSeconds > 0 && asked <= q.MaxTTL {
 		return false, 0, 0
 	}
 	req.TTLSeconds = int64(q.MaxTTL / time.Second)

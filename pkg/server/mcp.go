@@ -19,6 +19,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -215,7 +216,7 @@ func builtinMCPTools() []mcpTool {
 				if lang == "" {
 					lang = "bash"
 				}
-				return http.MethodPost, "/api/v1/sandboxes/execute?sandbox=" + urlq(strArg(a, "sandbox")),
+				return http.MethodPost, "/api/v1/sandboxes/execute?sandbox=" + pathSeg(strArg(a, "sandbox")),
 					map[string]any{"code": strArg(a, "code"), "language": lang, "timeout": floatArg(a, "timeout", 60)}, nil
 			},
 		},
@@ -227,8 +228,8 @@ func builtinMCPTools() []mcpTool {
 				"path":    str("absolute path inside the sandbox"),
 			}, "sandbox", "path"),
 			call: func(a map[string]any) (string, string, any, error) {
-				return http.MethodGet, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) +
-					"/toolbox/files/download?path=" + urlq(strArg(a, "path")), nil, nil
+				return http.MethodGet, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) +
+					"/toolbox/files/download?path=" + queryVal(strArg(a, "path")), nil, nil
 			},
 		},
 		{
@@ -253,8 +254,8 @@ func builtinMCPTools() []mcpTool {
 				if err := w.Close(); err != nil {
 					return "", "", nil, err
 				}
-				return http.MethodPost, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) +
-						"/toolbox/files/upload?path=" + urlq(path),
+				return http.MethodPost, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) +
+						"/toolbox/files/upload?path=" + queryVal(path),
 					&mcpRawBody{contentType: w.FormDataContentType(), data: buf.Bytes()}, nil
 			},
 		},
@@ -270,8 +271,8 @@ func builtinMCPTools() []mcpTool {
 				if p == "" {
 					p = "/workspace"
 				}
-				return http.MethodGet, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) +
-					"/toolbox/files?path=" + urlq(p), nil, nil
+				return http.MethodGet, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) +
+					"/toolbox/files?path=" + queryVal(p), nil, nil
 			},
 		},
 		{
@@ -279,7 +280,7 @@ func builtinMCPTools() []mcpTool {
 			Description: "Resume a stopped sandbox. Its /workspace data is still there.",
 			InputSchema: obj(map[string]any{"sandbox": str("sandbox name")}, "sandbox"),
 			call: func(a map[string]any) (string, string, any, error) {
-				return http.MethodPost, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) + "/start", nil, nil
+				return http.MethodPost, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) + "/start", nil, nil
 			},
 		},
 		{
@@ -287,7 +288,7 @@ func builtinMCPTools() []mcpTool {
 			Description: "Release the sandbox's CPU and memory without deleting it or its data.",
 			InputSchema: obj(map[string]any{"sandbox": str("sandbox name")}, "sandbox"),
 			call: func(a map[string]any) (string, string, any, error) {
-				return http.MethodPost, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) + "/stop", nil, nil
+				return http.MethodPost, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) + "/stop", nil, nil
 			},
 		},
 		{
@@ -295,7 +296,7 @@ func builtinMCPTools() []mcpTool {
 			Description: "Delete the sandbox and its workspace data.",
 			InputSchema: obj(map[string]any{"sandbox": str("sandbox name")}, "sandbox"),
 			call: func(a map[string]any) (string, string, any, error) {
-				return http.MethodDelete, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")), nil, nil
+				return http.MethodDelete, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")), nil, nil
 			},
 		},
 		{
@@ -306,9 +307,9 @@ func builtinMCPTools() []mcpTool {
 				"image":   str("image reference to write, e.g. sandrpod-snapshot/box:latest"),
 			}, "sandbox"),
 			call: func(a map[string]any) (string, string, any, error) {
-				path := "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) + "/snapshot"
+				path := "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) + "/snapshot"
 				if img := strArg(a, "image"); img != "" {
-					path += "?image=" + urlq(img)
+					path += "?image=" + queryVal(img)
 				}
 				return http.MethodPost, path, nil, nil
 			},
@@ -325,7 +326,7 @@ func builtinMCPTools() []mcpTool {
 				if p <= 0 || p > 65535 {
 					return "", "", nil, fmt.Errorf("port must be 1..65535")
 				}
-				return http.MethodGet, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) +
+				return http.MethodGet, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) +
 					"/preview/" + strconv.Itoa(p), nil, nil
 			},
 		},
@@ -378,7 +379,7 @@ func builtinMCPTools() []mcpTool {
 				if t := floatArg(a, "timeout", 0); t > 0 {
 					body["timeout"] = t
 				}
-				return http.MethodPost, "/api/v1/sandboxes/" + urlq(strArg(a, "sandbox")) +
+				return http.MethodPost, "/api/v1/sandboxes/" + pathSeg(strArg(a, "sandbox")) +
 					"/toolbox/code-interpreter/execute", body, nil
 			},
 			render: renderCodeResult,
@@ -392,12 +393,12 @@ func builtinMCPTools() []mcpTool {
 				"context": str("kernel id (required for restart/remove)"),
 			}, "sandbox"),
 			call: func(a map[string]any) (string, string, any, error) {
-				sb := urlq(strArg(a, "sandbox"))
+				sb := pathSeg(strArg(a, "sandbox"))
 				action := strArg(a, "action")
 				if action == "" {
 					action = "list"
 				}
-				id := urlq(strArg(a, "context"))
+				id := pathSeg(strArg(a, "context"))
 				switch action {
 				case "list":
 					return http.MethodGet, "/api/v1/sandboxes/" + sb + "/toolbox/code-interpreter/contexts", nil, nil
@@ -587,7 +588,14 @@ func writeRPC(w http.ResponseWriter, resp mcpResponse) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func urlq(s string) string { return strings.ReplaceAll(strings.TrimSpace(s), " ", "%20") }
+// pathSeg escapes one URL path segment (a sandbox name, a context id). A name
+// containing "/" or ".." must not be able to walk out of the route it is
+// spliced into.
+func pathSeg(s string) string { return url.PathEscape(strings.TrimSpace(s)) }
+
+// queryVal escapes a query-string value (a file path, an image reference).
+// "&", "#", "+" and "%" in a filename otherwise truncate or rewrite it.
+func queryVal(s string) string { return url.QueryEscape(strings.TrimSpace(s)) }
 
 func strArg(a map[string]any, k string) string {
 	if v, ok := a[k].(string); ok {
@@ -748,7 +756,7 @@ func (h *mcpHandler) deleteCachedSession(key mcpSessionKey) {
 // agent routing apply unchanged). Reuses a cached Mcp-Session-Id per
 // (caller, sandbox) and transparently re-initializes once if the session expired.
 func (h *mcpHandler) forwardSandboxMCP(r *http.Request, sandbox, mcpToken, method string, params map[string]any) (map[string]any, string) {
-	path := "/api/v1/sandboxes/" + urlq(sandbox) + "/mcp"
+	path := "/api/v1/sandboxes/" + pathSeg(sandbox) + "/mcp"
 
 	post := func(payload map[string]any, session string) *captureWriter {
 		encoded, _ := json.Marshal(payload)

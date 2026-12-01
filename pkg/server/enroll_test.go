@@ -130,3 +130,19 @@ func TestEnrol_MethodNotAllowed(t *testing.T) {
 		t.Fatalf("status = %d, want 405", resp.StatusCode)
 	}
 }
+
+// The enrolment credential must be the one the authenticator resolved. Reading
+// Authorization first picked up an unrelated MCP bearer whenever the request
+// carried both headers.
+func TestPresentedTokenMatchesAuthenticatorPrecedence(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/poders/enroll", nil)
+	r.Header.Set("X-Sandrpod-Token", "join-token")
+	r.Header.Set("Authorization", "Bearer unrelated-mcp-token")
+	if got := presentedToken(r); got != "join-token" {
+		t.Fatalf("presentedToken = %q, want the X-Sandrpod-Token credential", got)
+	}
+	r.Header.Del("X-Sandrpod-Token")
+	if got := presentedToken(r); got != "unrelated-mcp-token" {
+		t.Fatalf("presentedToken = %q, want the Authorization fallback", got)
+	}
+}

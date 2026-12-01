@@ -171,17 +171,37 @@ func resumeOnce(d resumeDeps) int {
 			// description left, so take the fields a client reads back from it —
 			// without them the console cannot tell it is a desktop sandbox and its
 			// row shows no image at all.
-			sb = &podpkg.SandboxInfo{Name: jobRoutingKey(job), DisplayName: job.SandboxName, State: podpkg.StatePending}
-			var req podpkg.CreateSandboxRequest
-			if len(job.Request) > 0 && json.Unmarshal(job.Request, &req) == nil {
-				sb.ImageID = req.ImageID
-				sb.Desktop = req.Desktop || strings.Contains(strings.ToLower(req.ImageID), "desktop")
-				sb.CPUCores = req.CPUCores
-				sb.MemoryMB = req.MemoryMB
-				sb.StorageMB = req.StorageMB
-				sb.TTLSeconds = req.TTLSeconds
-				sb.Region = req.Region
-				sb.ProviderType = req.ProviderType
+			sb = &podpkg.SandboxInfo{
+				ID:          job.ID,
+				Name:        jobRoutingKey(job),
+				DisplayName: job.SandboxName,
+				Owner:       job.Owner,
+				PoderID:     job.PoderID,
+				ProxyURL:    "tunnel://" + job.PoderID,
+				State:       podpkg.StatePending,
+			}
+			sb.ImageID = req.ImageID
+			sb.Desktop = req.Desktop || strings.Contains(strings.ToLower(req.ImageID), "desktop")
+			sb.CPUCores = req.CPUCores
+			sb.MemoryMB = req.MemoryMB
+			sb.StorageMB = req.StorageMB
+			sb.GPU = req.GPU
+			sb.PrivatePorts = req.PrivatePorts
+			sb.TTLSeconds = req.TTLSeconds
+			sb.Region = req.Region
+			sb.ProviderType = req.ProviderType
+			sb.CreatedAt = job.CreatedAt
+			if sb.CreatedAt.IsZero() {
+				sb.CreatedAt = now
+			}
+			sb.LastActivity = now
+			// The delivery below is pushCreateToPoder, which *updates* the record
+			// when the worker answers — it never creates one. Without this Add the
+			// create lands on the worker and the control plane has no record of
+			// the sandbox it just started, so it is running, billed and invisible.
+			if err := d.sandboxes.Add(sb); err != nil {
+				log.Printf("resume: job %s (%s): record the rebuilt sandbox: %v", job.ID, job.SandboxName, err)
+				continue
 			}
 			exists = true
 		}

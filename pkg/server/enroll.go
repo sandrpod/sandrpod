@@ -123,13 +123,19 @@ func mountEnrolment(mux *http.ServeMux, auth func(http.HandlerFunc) http.Handler
 
 // presentedToken is the bearer token on a request, the same one the authenticator
 // resolved. Kept here so the enrolment handler does not re-implement header parsing
-// differently from authentication.
+// differently from authentication: resolveRequest prefers X-Sandrpod-Token and
+// only falls back to Authorization, because Authorization may legitimately carry
+// an unrelated bearer (an MCP token). Reading them in the other order handed
+// enrol a credential that was never checked.
 func presentedToken(r *http.Request) string {
+	if t := strings.TrimSpace(r.Header.Get("X-Sandrpod-Token")); t != "" {
+		return t
+	}
 	h := r.Header.Get("Authorization")
 	if len(h) > 7 && strings.EqualFold(h[:7], "Bearer ") {
 		return strings.TrimSpace(h[7:])
 	}
-	return strings.TrimSpace(r.Header.Get("X-Sandrpod-Token"))
+	return ""
 }
 
 // NewWorkerCredential mints a credential in the shape the load balancer and the

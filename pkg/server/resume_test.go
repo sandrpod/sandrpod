@@ -162,8 +162,9 @@ func TestResume_DeliversWhenRecordWasNeverWritten(t *testing.T) {
 	memory := store.NewMemoryStores()
 	job := &podpkg.Job{
 		ID: "j-lost", Type: podpkg.JobTypeCreateSandbox, Status: podpkg.JobStatusPending,
-		SandboxName: "never-delivered", PoderID: "p1",
-		Request:   []byte(`{"name":"never-delivered"}`),
+		SandboxName: "never-delivered", PoderID: "p1", Owner: "alice",
+		RoutingID: "sb-lost",
+		Request:   []byte(`{"name":"sb-lost","gpu":1}`),
 		CreatedAt: time.Now().Add(-5 * time.Minute), UpdatedAt: time.Now().Add(-5 * time.Minute),
 	}
 	_ = memory.Jobs.AddJob(job)
@@ -175,6 +176,16 @@ func TestResume_DeliversWhenRecordWasNeverWritten(t *testing.T) {
 	resumeOnce(d)
 	if !delivered {
 		t.Fatal("never delivered a create whose record was never written")
+	}
+	// The delivery is pushCreateToPoder, which only *updates* a record. The
+	// rebuilt one must be persisted first, or the sandbox starts on the worker
+	// with nothing on the control plane that names it.
+	sb, ok := memory.Sandboxes.Get("sb-lost")
+	if !ok {
+		t.Fatal("the rebuilt sandbox record was never written")
+	}
+	if sb.Owner != "alice" || sb.PoderID != "p1" || sb.GPU != 1 || sb.DisplayName != "never-delivered" {
+		t.Fatalf("rebuilt record lost the job payload: %+v", sb)
 	}
 }
 

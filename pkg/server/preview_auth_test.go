@@ -11,6 +11,7 @@ import (
 	"time"
 
 	podpkg "github.com/sandrpod/sandrpod/pkg/sandpod"
+	"github.com/sandrpod/sandrpod/pkg/store"
 )
 
 func TestPreviewTokenRoundTrip(t *testing.T) {
@@ -63,6 +64,36 @@ func TestPortProxyRequiresCredential(t *testing.T) {
 	r3.Header.Set("Authorization", "Bearer platform-token")
 	if !d.previewAuthorized(httptest.NewRecorder(), r3, "box", 6901) {
 		t.Fatal("a valid platform token was refused")
+	}
+}
+
+// A deployment that issues its credentials from the database has neither
+// PreviewSecret nor the legacy platform token, so previewSecret() is empty.
+// That must not close previews: a valid owner key is still a credential.
+func TestPreviewAuthorized_NoPreviewSecretButIssuedKey(t *testing.T) {
+	keys := newAPIKeyIndex()
+	keys.put(hashKey("e2b_alicekey"), Identity{Name: "workspace:alice", Role: RoleUser})
+	keys.put(hashKey("e2b_bobkey"), Identity{Name: "workspace:bob", Role: RoleUser})
+	memory := store.NewMemoryStores()
+	_ = memory.Sandboxes.Add(&podpkg.SandboxInfo{Name: "box", Owner: "workspace:alice"})
+	d := e2bDeps{cfg: Config{Keys: keys}, sandboxes: memory.Sandboxes}
+	if secret := d.cfg.previewSecret(); len(secret) != 0 {
+		t.Fatalf("test setup: expected no preview secret, got %q", secret)
+	}
+
+	keyed := func(key string) *http.Request {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("X-Sandrpod-Token", key)
+		return r
+	}
+	if !d.previewAuthorized(httptest.NewRecorder(), keyed("e2b_alicekey"), "box", 6901) {
+		t.Fatal("the owner's issued key was refused on a deployment with no preview secret")
+	}
+	if d.previewAuthorized(httptest.NewRecorder(), keyed("e2b_bobkey"), "box", 6901) {
+		t.Fatal("another tenant's key opened the preview")
+	}
+	if d.previewAuthorized(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "box", 6901) {
+		t.Fatal("an unauthenticated request was allowed")
 	}
 }
 

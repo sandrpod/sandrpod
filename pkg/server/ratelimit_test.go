@@ -1,6 +1,7 @@
 package server
 
 import (
+	"strconv"
 	"testing"
 	"time"
 )
@@ -34,5 +35,23 @@ func TestRateLimiterSweepsStaleKeys(t *testing.T) {
 	}
 	if _, ok := rl.buckets["new"]; !ok {
 		t.Fatal("the current key must survive the sweep")
+	}
+}
+
+// The sweep runs once a minute; a flood of distinct keys inside that window used
+// to grow the map at request speed. At the hard cap, a new key is refused rather
+// than admitted untracked.
+func TestRateLimiterHardCapRefusesNewKeys(t *testing.T) {
+	rl := newRateLimiter(10)
+	now := time.Now()
+	for i := 0; i < rateLimiterMaxKeys; i++ {
+		rl.buckets[strconv.Itoa(i)] = &bucket{tokens: 1, last: now}
+	}
+	rl.lastSweep = now // the entries are fresh; a sweep cannot free space
+	if rl.allow("brand-new-key") {
+		t.Fatal("a new key was admitted while the table was at its hard cap")
+	}
+	if _, ok := rl.buckets["brand-new-key"]; ok {
+		t.Fatal("the untracked key was inserted anyway")
 	}
 }

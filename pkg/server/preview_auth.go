@@ -92,29 +92,31 @@ func (d e2bDeps) previewAuthorized(w http.ResponseWriter, r *http.Request, sandb
 	if d.open() {
 		return true
 	}
+	// Signed URLs and cookies are only one of the accepted credentials. A
+	// deployment that authenticates with DB-issued API keys alone has no
+	// preview secret (PreviewSecret and the legacy platform token can both be
+	// unset), and refusing here before the credential checks made every preview
+	// a 401 on exactly those deployments.
 	secret := d.cfg.previewSecret()
-	if len(secret) == 0 {
-		// No secret and auth is on: nothing can be verified, so refuse rather
-		// than silently exposing the sandbox.
-		return false
-	}
-	q := r.URL.Query().Get("token")
-	if q != "" && verifyPreviewToken(secret, q, sandbox, port) {
-		// Persist it for the page's subresources and websocket: a browser cannot
-		// add a header to a WS handshake, but it does send cookies.
-		http.SetCookie(w, &http.Cookie{
-			Name:     PreviewCookie,
-			Value:    q,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   true,
-			MaxAge:   int((2 * time.Hour).Seconds()),
-		})
-		return true
-	}
-	if c, err := r.Cookie(PreviewCookie); err == nil && verifyPreviewToken(secret, c.Value, sandbox, port) {
-		return true
+	if len(secret) > 0 {
+		q := r.URL.Query().Get("token")
+		if q != "" && verifyPreviewToken(secret, q, sandbox, port) {
+			// Persist it for the page's subresources and websocket: a browser cannot
+			// add a header to a WS handshake, but it does send cookies.
+			http.SetCookie(w, &http.Cookie{
+				Name:     PreviewCookie,
+				Value:    q,
+				Path:     "/",
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+				Secure:   true,
+				MaxAge:   int((2 * time.Hour).Seconds()),
+			})
+			return true
+		}
+		if c, err := r.Cookie(PreviewCookie); err == nil && verifyPreviewToken(secret, c.Value, sandbox, port) {
+			return true
+		}
 	}
 	// A platform credential (API key / envd token) is enough: this keeps the E2B
 	// SDK's envd and port-proxy calls working, and lets CLI users curl a preview

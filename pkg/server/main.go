@@ -427,14 +427,80 @@ func startFleetReapers(ctx context.Context, stores podpkg.Stores, tunnelStore *t
 	go reapIdlePoders(ctx, ttl, stores.Poders, stores.Sandboxes, tunnelStore)
 }
 
+// snapshotRow is one snapshot image as a worker reports it.
+type snapshotRow struct {
+	Image     string `json:"image"`
+	Source    string `json:"source"`
+	PoderID   string `json:"poder_id"`
+	CreatedAt int64  `json:"created_at"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+
+// listWorkerSnapshots asks every online worker for its snapshots. The same image
+// may be reported by several workers (it was committed on one and can be listed
+// from each); callers dedupe. A worker that does not answer is skipped: this is
+// the console's "create from snapshot" list, not a source of truth.
+func listWorkerSnapshots(ctx context.Context, poderStore podpkg.PoderRepository, tunnelStore *tunnel.TunnelStore) []snapshotRow {
+	var out []snapshotRow
+	for _, pdr := range poderStore.List() {
+		if pdr.State != podpkg.PoderStateOnline {
+			continue
+		}
+		t, ok := tunnelStore.Get(pdr.ID)
+		if !ok {
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://poder/snapshots", nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		resp, err := t.Client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		var payload struct {
+			Snapshots []struct {
+				Image     string `json:"image"`
+				Source    string `json:"source"`
+				CreatedAt int64  `json:"created_at"`
+				SizeBytes int64  `json:"size_bytes"`
+			} `json:"snapshots"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		cancel()
+		for _, sn := range payload.Snapshots {
+			out = append(out, snapshotRow{Image: sn.Image, Source: sn.Source, PoderID: pdr.ID, CreatedAt: sn.CreatedAt, SizeBytes: sn.SizeBytes})
+		}
+	}
+	return out
+}
+
 func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.TunnelStore) http.Handler {
+	return NewWithContext(context.Background(), cfg, stores, tunnelStore, directStore)
+}
+
+// NewWithContext is New with a lifetime for the background loops it starts.
+//
+// The fleet reapers and the job pruner belong to the process, so an embedding
+// build needs a handle on them; Main passes the context it cancels on SIGTERM.
+// Leaving this as context.Background() (and starting the same loops again in
+// Main) gave every process two copies of each reaper, one of which could never
+// be stopped.
+func NewWithContext(ctx context.Context, cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.TunnelStore) http.Handler {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// An embedding build (the commercial one) never calls Main, so this is the
 	// only place provider registration can happen for it. Idempotent either way.
 	registerProviders()
 	// Same reason: without these, a worker that stops heartbeating stays ONLINE
 	// forever and cloud VMs provisioned on demand are never reclaimed.
-	startFleetReapers(context.Background(), stores, tunnelStore)
-	startJobPruner(context.Background(), stores.Jobs)
+	startFleetReapers(ctx, stores, tunnelStore)
+	startJobPruner(ctx, stores.Jobs)
 	jobStore := stores.Jobs
 	sandboxStore := stores.Sandboxes
 	poderStore := stores.Poders
@@ -860,9 +926,12 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 			log.Printf("Agent %s disconnected", sandboxName)
 		}()
 
-		for !t.Closed() {
-			time.Sleep(5 * time.Second)
-		}
+		// Block until the tunnel dies. Wait() is driven by the yamux ping, so
+		// the disconnect is noticed in seconds rather than at the next poll —
+		// and a polling loop per connected agent is thousands of wakeups per
+		// second at fleet scale for no information the session does not already
+		// have.
+		t.Wait()
 	}))
 
 	// === Poder API ===
@@ -1148,6 +1217,7 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 					StorageMB:    req.StorageMB,
 					PrivatePorts: req.PrivatePorts,
 					Runtime:      req.Runtime,
+					GPU:          req.GPU,
 					Labels:       req.Labels,
 					Network:      req.Network,
 					Arch:         poderArch,
@@ -1296,6 +1366,7 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 	// console can offer "create from snapshot" instead of asking the user to
 	// remember image tags.
 	mux.HandleFunc("/api/v1/snapshots", authMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		ident := IdentityFrom(r)
 		if r.Method == http.MethodDelete {
 			image := r.URL.Query().Get("image")
 			poderID := r.URL.Query().Get("poder_id")
@@ -1303,14 +1374,43 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 				http.Error(w, "image is required", http.StatusBadRequest)
 				return
 			}
-			// The image lives on one worker; senza a poder_id, ask every online
-			// worker that holds it (the same image may exist on several).
-			targets := []string{poderID}
-			if poderID == "" {
-				targets = nil
-				for _, pdr := range poderStore.List() {
-					if pdr.State == podpkg.PoderStateOnline {
-						targets = append(targets, pdr.ID)
+			// A snapshot is a copy of a sandbox's filesystem, so deleting one is
+			// scoped like the sandbox it was committed from. The source is only
+			// recorded on the worker, so ask the fleet before removing anything.
+			// The same tag can exist on several tenants' workers, so the delete
+			// is narrowed to the workers whose copy belongs to this caller —
+			// deleting by tag on every online worker would remove another
+			// tenant's image with the same name. 404 (not 403) for someone
+			// else's image: whether it exists is the owner's information too.
+			var targets []string
+			if !ident.IsAdmin() {
+				allowed := map[string]bool{}
+				for _, sn := range listWorkerSnapshots(r.Context(), poderStore, tunnelStore) {
+					if sn.Image == image && canAccessSnapshot(ident, sn.Source, sandboxStore) {
+						allowed[sn.PoderID] = true
+					}
+				}
+				if len(allowed) == 0 || (poderID != "" && !allowed[poderID]) {
+					http.Error(w, "snapshot not found", http.StatusNotFound)
+					return
+				}
+				if poderID != "" {
+					targets = []string{poderID}
+				} else {
+					for id := range allowed {
+						targets = append(targets, id)
+					}
+				}
+			} else {
+				// The image lives on one worker; senza a poder_id, ask every online
+				// worker that holds it (the same image may exist on several).
+				targets = []string{poderID}
+				if poderID == "" {
+					targets = nil
+					for _, pdr := range poderStore.List() {
+						if pdr.State == podpkg.PoderStateOnline {
+							targets = append(targets, pdr.ID)
+						}
 					}
 				}
 			}
@@ -1353,52 +1453,24 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		type row struct {
-			Image     string `json:"image"`
-			Source    string `json:"source"`
-			PoderID   string `json:"poder_id"`
-			CreatedAt int64  `json:"created_at"`
-			SizeBytes int64  `json:"size_bytes"`
-		}
-		out := make([]row, 0)
+		out := make([]snapshotRow, 0)
 		// The same image can live on several workers (it was committed on one,
 		// listed from each). Dedupe by image: a user thinks in snapshots, not in
 		// copies, and a duplicate row invites deleting "one of them" that is
 		// actually the same tag twice.
 		seen := map[string]bool{}
-		for _, pdr := range poderStore.List() {
-			if pdr.State != podpkg.PoderStateOnline {
+		for _, sn := range listWorkerSnapshots(r.Context(), poderStore, tunnelStore) {
+			if seen[sn.Image] {
 				continue
 			}
-			t, ok := tunnelStore.Get(pdr.ID)
-			if !ok {
+			// Scope by the sandbox that produced the image: its filesystem, its
+			// owner. Without this every authenticated tenant saw — and the DELETE
+			// above removed — every snapshot on the fleet.
+			if !canAccessSnapshot(ident, sn.Source, sandboxStore) {
 				continue
 			}
-			reqCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://poder/snapshots", nil)
-			resp, err := t.Client.Do(req)
-			if err != nil {
-				cancel()
-				continue
-			}
-			var payload struct {
-				Snapshots []struct {
-					Image     string `json:"image"`
-					Source    string `json:"source"`
-					CreatedAt int64  `json:"created_at"`
-					SizeBytes int64  `json:"size_bytes"`
-				} `json:"snapshots"`
-			}
-			_ = json.NewDecoder(resp.Body).Decode(&payload)
-			resp.Body.Close()
-			cancel()
-			for _, sn := range payload.Snapshots {
-				if seen[sn.Image] {
-					continue
-				}
-				seen[sn.Image] = true
-				out = append(out, row{Image: sn.Image, Source: sn.Source, PoderID: pdr.ID, CreatedAt: sn.CreatedAt, SizeBytes: sn.SizeBytes})
-			}
+			seen[sn.Image] = true
+			out = append(out, sn)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"snapshots": out})
@@ -1590,7 +1662,11 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 					return
 				}
 				if clamped, asked, capped := clampGPUTTL(q, &req); clamped {
-					log.Printf("create %s: GPU sandbox asked for ttl %v, clamped to %v", req.Name, asked, capped)
+					askedDesc := asked.String()
+					if asked <= 0 {
+						askedDesc = "no ttl"
+					}
+					log.Printf("create %s: GPU sandbox asked for ttl %s, clamped to %v", req.Name, askedDesc, capped)
 				}
 			}
 
@@ -1661,12 +1737,20 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 					StorageMB:    req.StorageMB,
 					PrivatePorts: req.PrivatePorts,
 					Runtime:      req.Runtime,
+					GPU:          req.GPU,
 					Labels:       req.Labels,
 					Network:      req.Network,
 					CreatedAt:    time.Now(),
 					LastActivity: time.Now(),
 				}
 				if err := sandboxStore.Add(sandbox); err != nil {
+					// The job was written first. Leaving it PENDING beside no
+					// record means the resumer (and the client's poll) goes on
+					// waiting for a create the store already refused.
+					_ = jobStore.UpdateJob(job.ID, func(j *podpkg.Job) {
+						j.Status = podpkg.JobStatusFailed
+						j.ErrorMessage = "sandbox record could not be written: " + err.Error()
+					})
 					http.Error(w, err.Error(), http.StatusConflict)
 					return
 				}
@@ -1805,11 +1889,11 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 				body, _ = io.ReadAll(r.Body)
 			}
 			req, _ := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
-			for k, v := range r.Header {
-				if k != "Host" {
-					req.Header[k] = v
-				}
-			}
+			// Same rule as every other tunnel proxy: the worker authenticates on
+			// the tunnel, and in employee-PC mode the worker binary belongs to a
+			// semi-trusted end user — a platform token forwarded here is one they
+			// can replay against the control plane.
+			copyProxyHeaders(req.Header, r.Header, false)
 			resp, err := t.StreamClient().Do(req)
 			if err != nil {
 				http.Error(w, "failed to stream", http.StatusBadGateway)
@@ -1951,7 +2035,7 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 			if r.URL.RawQuery != "" {
 				targetURL += "?" + r.URL.RawQuery
 			}
-			proxyHTTPStreaming(t, r, targetURL, w)
+			proxyHTTPStreaming(t, r, targetURL, w, platformCredentialCheck(cfg))
 			return
 		}
 
@@ -2358,7 +2442,12 @@ func New(cfg Config, stores podpkg.Stores, tunnelStore, directStore *tunnel.Tunn
 			if req.Result != nil {
 				job.Result = req.Result
 			}
-			sandboxName = job.SandboxName
+			// The sandbox row is keyed by its routing id; SandboxName is the
+			// tenant-scoped display name and only matches for legacy rows. Updating
+			// by the display name silently missed every sandbox whose display name
+			// differs from its routing key, leaving it PENDING while the job said
+			// COMPLETED.
+			sandboxName = jobRoutingKey(job)
 			jobType = job.Type
 		})
 		if err != nil {
@@ -2599,7 +2688,16 @@ func Main() {
 	if cfg.authDisabled() {
 		log.Printf("WARNING: authentication is DISABLED — no token of any kind is configured, so every request runs as an anonymous admin. Set SANDRPOD_TOKEN (or -token / -tokens-file, or issue a key with `sandrpod-cli token create`) before exposing this server beyond localhost.")
 	}
-	handler := New(cfg, stores, tunnelStore, directStore)
+	// Set the preview domain before New: the native handlers capture Config by
+	// value, and assigning it afterwards left GET .../preview/{port} without a
+	// wildcard host even though SANDRPOD_E2B_DOMAIN was set.
+	if dom := os.Getenv("SANDRPOD_E2B_DOMAIN"); dom != "" {
+		cfg.E2BDomain = dom
+	}
+	// One cancellable context owns every process-lifetime loop (reapers, job
+	// pruner, the file watchers below); SIGTERM cancels it.
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	handler := NewWithContext(rootCtx, cfg, stores, tunnelStore, directStore)
 
 	// E2B-compatible gateway (opt-in). Two ways to enable:
 	//   SANDRPOD_E2B_DOMAIN — production: host-routed on the main port
@@ -2608,8 +2706,7 @@ func Main() {
 	//     gateway in path mode, for pointing the unmodified E2B SDK at over
 	//     http (E2B_API_URL + E2B_SANDBOX_URL = http://host:<port>,
 	//     E2B_VALIDATE_API_KEY=false). No DNS/TLS required. See docs/E2B_COMPAT.md.
-	if dom := os.Getenv("SANDRPOD_E2B_DOMAIN"); dom != "" {
-		cfg.E2BDomain = dom
+	if dom := cfg.E2BDomain; dom != "" {
 		handler = e2bHostRouter(dom, NewE2BGateway(dom, cfg, stores, tunnelStore, directStore), handler)
 		log.Printf("E2B-compatible gateway enabled: api.%s (control plane) + <port>-<id>.%s (envd)", dom, dom)
 	}
@@ -2657,8 +2754,6 @@ func Main() {
 		WriteTimeout: 0,
 	}
 
-	rootCtx, rootCancel := context.WithCancel(context.Background())
-
 	go func() {
 		sigChan := make(chan os.Signal, 1)
 		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
@@ -2670,7 +2765,6 @@ func Main() {
 		server.Shutdown(ctx)
 	}()
 
-	startFleetReapers(rootCtx, stores, tunnelStore)
 	// Idle reclamation (cost safety). The sandbox reaper always runs so
 	// per-sandbox ttl_seconds work; the global default stays opt-in (0 = only
 	// sandboxes that set their own TTL are reaped).
@@ -2913,6 +3007,52 @@ func copyProxyHeaders(dst, src http.Header, keepAuthorization bool) {
 	}
 }
 
+// isPlatformBearer reports whether an Authorization header value carries one of
+// this server's own credentials (as opposed to a token meant for the service
+// inside the sandbox).
+func isPlatformBearer(v string, isPlatform func(string) bool) bool {
+	if isPlatform == nil || len(v) < 8 {
+		return false
+	}
+	if !strings.EqualFold(v[:7], "Bearer ") {
+		return false
+	}
+	return isPlatform(strings.TrimSpace(v[7:]))
+}
+
+// platformCredentialCheck returns a predicate that reports whether a raw token
+// is a credential this server accepted. Used only to decide what NOT to forward
+// into a sandbox.
+func platformCredentialCheck(cfg Config) func(string) bool {
+	return func(tok string) bool {
+		_, ok := resolveToken(cfg, tok)
+		return ok
+	}
+}
+
+// dropPlatformAuthorization removes Authorization values that are this server's
+// own credentials, keeping any other bearer (the per-sandbox MCP token).
+func dropPlatformAuthorization(h http.Header, isPlatform func(string) bool) {
+	if isPlatform == nil {
+		return
+	}
+	vals := h.Values("Authorization")
+	if len(vals) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if !isPlatformBearer(v, isPlatform) {
+			kept = append(kept, v)
+		}
+	}
+	if len(kept) == 0 {
+		h.Del("Authorization")
+		return
+	}
+	h["Authorization"] = kept
+}
+
 func proxyHTTP(t *tunnel.PoderTunnel, r *http.Request, targetURL string, w http.ResponseWriter) {
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
 	if err != nil {
@@ -2973,7 +3113,7 @@ func isWebSocketUpgrade(r *http.Request) bool {
 // replay the request head, wait for the peer's 101, then become a dumb pipe in
 // both directions. Anything that is not a 101 is forwarded as a normal response
 // so the caller still sees the peer's error.
-func proxyWebSocket(t *tunnel.PoderTunnel, r *http.Request, targetURL string, w http.ResponseWriter) {
+func proxyWebSocket(t *tunnel.PoderTunnel, r *http.Request, targetURL string, w http.ResponseWriter, isPlatformCredential func(string) bool) {
 	log.Printf("ws relay start: %s conn=%q upgrade=%q", targetURL, r.Header.Get("Connection"), r.Header.Get("Upgrade"))
 	conn, err := t.OpenRaw(r.Context())
 	if err != nil {
@@ -2991,10 +3131,20 @@ func proxyWebSocket(t *tunnel.PoderTunnel, r *http.Request, targetURL string, w 
 	head.WriteString(r.Method + " " + u.RequestURI() + " HTTP/1.1\r\n")
 	head.WriteString("Host: " + u.Host + "\r\n")
 	for k, vals := range r.Header {
-		if strings.EqualFold(k, "Host") {
+		// The raw head used to replay every header, including the platform
+		// token the caller authenticated with. The peer is a service inside the
+		// sandbox, which runs the sandbox owner's code: a platform credential
+		// handed to it is a credential they can replay against the control
+		// plane. X-Sandrpod-Token always goes; an Authorization bearer goes only
+		// when it is this server's own credential (a per-sandbox MCP token is
+		// the service's, and must reach it).
+		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "X-Sandrpod-Token") {
 			continue
 		}
 		for _, v := range vals {
+			if strings.EqualFold(k, "Authorization") && isPlatformBearer(v, isPlatformCredential) {
+				continue
+			}
 			head.WriteString(k + ": " + v + "\r\n")
 		}
 	}
@@ -3061,13 +3211,13 @@ func readResponseHead(br *bufio.Reader) (head []byte, statusLine string, err err
 	}
 }
 
-func proxyHTTPStreaming(t *tunnel.PoderTunnel, r *http.Request, targetURL string, w http.ResponseWriter) {
+func proxyHTTPStreaming(t *tunnel.PoderTunnel, r *http.Request, targetURL string, w http.ResponseWriter, isPlatformCredential func(string) bool) {
 	// A WebSocket upgrade is not an HTTP request/response: client.Do() would see
 	// the 101 and hand back a body it cannot read, leaving the browser's socket
 	// half-open forever ("connecting..." in the KasmVNC viewer). Copy bytes on a
 	// hijacked connection instead.
 	if isWebSocketUpgrade(r) {
-		proxyWebSocket(t, r, targetURL, w)
+		proxyWebSocket(t, r, targetURL, w, isPlatformCredential)
 		return
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
@@ -3078,6 +3228,10 @@ func proxyHTTPStreaming(t *tunnel.PoderTunnel, r *http.Request, targetURL string
 	// Streaming proxy is used only for the MCP endpoint, whose Authorization
 	// header carries the mcp_token the in-sandbox bridge must receive — keep it.
 	copyProxyHeaders(req.Header, r.Header, true)
+	// …but only that. A client that authenticated with its platform key in
+	// Authorization (the legacy scheme) must not have it forwarded into the
+	// sandbox, where the owner's code can read and replay it.
+	dropPlatformAuthorization(req.Header, isPlatformCredential)
 	resp, err := t.StreamClient().Do(req)
 	if err != nil {
 		log.Printf("tunnel streaming proxy %s error: %v", targetURL, err)

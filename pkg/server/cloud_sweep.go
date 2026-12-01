@@ -70,8 +70,14 @@ func startCloudSweeper(ctx context.Context, ps podpkg.PoderRepository) {
 	log.Printf("cloud sweeper enabled: mode=%s interval=%v", mode, interval)
 	go func() {
 		// A first pass shortly after boot catches leftovers from a previous
-		// process, then settle into the interval.
-		time.Sleep(2 * time.Minute)
+		// process, then settle into the interval. Cancellable: a shutdown inside
+		// the first two minutes used to hold this goroutine (and any test that
+		// waits for it) for the full sleep.
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Minute):
+		}
 		for {
 			sweepCloudOnce(ctx, ps, mode, providerLister, factoryVMTerminator)
 			select {

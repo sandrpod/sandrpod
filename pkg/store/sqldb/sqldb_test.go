@@ -35,6 +35,7 @@ func TestSandboxRepo_CRUD(t *testing.T) {
 		PoderURL:     "tunnel://poder-001",
 		Labels:       map[string]string{"env": "test"},
 		Runtime:      "gvisor",
+		GPU:          1, // the GPU quota and metering read this
 		CreatedAt:    now,
 		LastActivity: now,
 	}
@@ -60,6 +61,9 @@ func TestSandboxRepo_CRUD(t *testing.T) {
 	}
 	if got.Runtime != "gvisor" {
 		t.Errorf("Runtime: got %q, want gvisor", got.Runtime)
+	}
+	if got.GPU != 1 {
+		t.Errorf("GPU: got %d, want 1", got.GPU)
 	}
 
 	// Get missing

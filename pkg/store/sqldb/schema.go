@@ -142,6 +142,10 @@ var columnMigrations = []string{
 	`ALTER TABLE sandboxes ADD COLUMN storage_mb INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE sandboxes ADD COLUMN private_ports INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE sandboxes ADD COLUMN runtime TEXT NOT NULL DEFAULT ''`,
+	// GPU count, so the per-owner GPU quota and metering can see it. It was
+	// stored only in memory, which made every GPU sandbox look like a CPU one
+	// on a SQL-backed deployment.
+	`ALTER TABLE sandboxes ADD COLUMN gpu INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE poders ADD COLUMN capabilities TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE poders ADD COLUMN workspace TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE sandboxes ADD COLUMN display_name TEXT NOT NULL DEFAULT ''`,

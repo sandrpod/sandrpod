@@ -31,6 +31,13 @@ type bucket struct {
 const (
 	rateLimiterSweepEvery = time.Minute
 	rateLimiterStaleAfter = 10 * time.Minute
+	// rateLimiterMaxKeys bounds the table between sweeps. The sweep alone was a
+	// one-minute window in which a flood of distinct keys (client addresses)
+	// grew the map at request speed — the limiter became the memory-exhaustion
+	// path it exists to prevent.
+	rateLimiterMaxKeys = 100_000
+	// failLimiterMaxKeys is the same bound for the wrong-credential table.
+	failLimiterMaxKeys = 100_000
 )
 
 func newRateLimiter(perSecond float64) *rateLimiter {
@@ -43,15 +50,19 @@ func (rl *rateLimiter) allow(key string) bool {
 	defer rl.mu.Unlock()
 	now := time.Now()
 	if now.Sub(rl.lastSweep) > rateLimiterSweepEvery {
-		for k, b := range rl.buckets {
-			if now.Sub(b.last) > rateLimiterStaleAfter {
-				delete(rl.buckets, k)
-			}
-		}
-		rl.lastSweep = now
+		rl.sweepLocked(now)
 	}
 	b, ok := rl.buckets[key]
 	if !ok {
+		if len(rl.buckets) >= rateLimiterMaxKeys {
+			// Sweep early: the table is full, so the minute may not have passed.
+			rl.sweepLocked(now)
+			if len(rl.buckets) >= rateLimiterMaxKeys {
+				// Fail closed and track nothing new: admitting an untracked key
+				// would let the flood bypass the limiter entirely.
+				return false
+			}
+		}
 		b = &bucket{tokens: rl.burst(), last: now}
 		rl.buckets[key] = b
 	}
@@ -65,6 +76,16 @@ func (rl *rateLimiter) allow(key string) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// sweepLocked drops buckets no request has touched recently. Caller holds rl.mu.
+func (rl *rateLimiter) sweepLocked(now time.Time) {
+	for k, b := range rl.buckets {
+		if now.Sub(b.last) > rateLimiterStaleAfter {
+			delete(rl.buckets, k)
+		}
+	}
+	rl.lastSweep = now
 }
 
 // burst is the bucket's capacity: two seconds' worth of requests, but never less
@@ -135,6 +156,15 @@ func (f *failLimiter) fail(key string) {
 	}
 	e, ok := f.m[key]
 	if !ok || now.Sub(e.first) > f.window {
+		if !ok && len(f.m) >= failLimiterMaxKeys {
+			// Every entry is still live (a distributed attack inside one window).
+			// Evict one to stay bounded; dropping the newest key instead would
+			// let an attacker who rotates addresses never be counted at all.
+			for k := range f.m {
+				delete(f.m, k)
+				break
+			}
+		}
 		e = &failEntry{first: now}
 		f.m[key] = e
 	}

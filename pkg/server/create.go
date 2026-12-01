@@ -244,6 +244,9 @@ func runSandboxCreate(
 			s.StorageMB = req.StorageMB
 			s.PrivatePorts = req.PrivatePorts
 			s.Runtime = req.Runtime
+			// GPU is what the quota counts and what metering reads; a record that
+			// never stores it makes every GPU sandbox look like a CPU one.
+			s.GPU = req.GPU
 			// Same-name recreate: the record must describe the image it will run,
 			// or the console loses the desktop button on a sandbox it just made.
 			if req.ImageID != "" {
@@ -279,6 +282,7 @@ func runSandboxCreate(
 			StorageMB:    req.StorageMB,
 			PrivatePorts: req.PrivatePorts,
 			Runtime:      req.Runtime,
+			GPU:          req.GPU,
 			Labels:       req.Labels,
 			Network:      req.Network,
 			PoderID:      schedJob.PoderID,

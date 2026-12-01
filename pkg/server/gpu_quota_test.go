@@ -54,6 +54,18 @@ func TestClampGPUTTL(t *testing.T) {
 	if clamped, _, _ := clampGPUTTL(q, cpu); clamped {
 		t.Fatal("a CPU sandbox must not be clamped by the GPU TTL policy")
 	}
+	// "No TTL" is the longest TTL: an unset TTLSeconds used to skip the cap and
+	// leave a GPU sandbox that never idles out.
+	unset := &podpkg.CreateSandboxRequest{GPU: 1}
+	clampedUnset, from, cappedUnset := clampGPUTTL(q, unset)
+	if !clampedUnset || from != 0 || cappedUnset != 2*time.Hour || unset.TTLSeconds != int64(2*time.Hour/time.Second) {
+		t.Fatalf("an unset GPU TTL must clamp to the maximum: clamped=%v from=%v capped=%v ttl=%d",
+			clampedUnset, from, cappedUnset, unset.TTLSeconds)
+	}
+	negative := &podpkg.CreateSandboxRequest{GPU: 1, TTLSeconds: -1}
+	if clamped, _, _ := clampGPUTTL(q, negative); !clamped {
+		t.Fatal("a negative GPU TTL must not escape the cap")
+	}
 }
 
 func TestGPUQuotaFromEnvDefaults(t *testing.T) {
