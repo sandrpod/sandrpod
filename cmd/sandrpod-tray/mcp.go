@@ -19,8 +19,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -162,19 +164,37 @@ func httpMCPServerAction(w http.ResponseWriter, r *http.Request) {
 		Name   string `json:"name"`
 		Action string `json:"action"` // restart | disable
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(w, r, &body); err != nil {
 		http.Error(w, "bad body", http.StatusBadRequest)
 		return
 	}
-	if body.Name == "" || body.Action == "" {
-		http.Error(w, "name and action required", http.StatusBadRequest)
+	path, err := mcpAdminActionPath(body.Name, body.Action)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := newMCPAdminClient().post("/admin/servers/"+body.Name+"/"+body.Action, nil); err != nil {
+	if err := newMCPAdminClient().post(path, nil); err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// mcpAdminActionPath validates a server name and action before splicing them
+// into the agent's admin URL. The action is an allow-list ("restart" or
+// "disable" only), and the name may not contain a path separator or name a
+// relative directory: escaping alone does not stop "../x" from addressing a
+// different admin route once the receiving side decodes the path.
+func mcpAdminActionPath(name, action string) (string, error) {
+	switch action {
+	case "restart", "disable":
+	default:
+		return "", fmt.Errorf("unsupported action %q (restart or disable)", action)
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("invalid server name %q", name)
+	}
+	return "/admin/servers/" + url.PathEscape(name) + "/" + action, nil
 }
 
 // ---- Tray submenu wiring ----
@@ -182,10 +202,11 @@ func httpMCPServerAction(w http.ResponseWriter, r *http.Request) {
 // mcpMenu holds the dynamic submenu items so the refresh goroutine can
 // update their titles in place.
 type mcpMenu struct {
-	mu     sync.Mutex
-	parent *systray.MenuItem
-	items  map[string]*mcpMenuItem // server name -> item handle
-	reload *systray.MenuItem
+	mu          sync.Mutex
+	parent      *systray.MenuItem
+	items       map[string]*mcpMenuItem // server name -> item handle
+	reload      *systray.MenuItem
+	placeholder *systray.MenuItem // "（未连接）", shown only while the agent is unreachable
 }
 
 type mcpMenuItem struct {
@@ -198,12 +219,14 @@ type mcpMenuItem struct {
 func initMCPMenu() *mcpMenu {
 	parent := systray.AddMenuItem("MCP 服务", "聚合本机 stdio MCP 服务器")
 	reload := parent.AddSubMenuItem("重载 mcp.json", "重新读取配置并应用变更")
-	parent.AddSubMenuItemCheckbox("（未连接）", "", false).Disable()
+	placeholder := parent.AddSubMenuItemCheckbox("（未连接）", "", false)
+	placeholder.Disable()
 
 	m := &mcpMenu{
-		parent: parent,
-		items:  map[string]*mcpMenuItem{},
-		reload: reload,
+		parent:      parent,
+		items:       map[string]*mcpMenuItem{},
+		reload:      reload,
+		placeholder: placeholder,
 	}
 
 	go func() {
@@ -237,9 +260,11 @@ func (m *mcpMenu) refresh() {
 	var mfst mcpManifest
 	if err := cli.get("/admin/manifest", &mfst); err != nil {
 		m.parent.SetTitle("MCP 服务（未连接）")
+		m.placeholder.Show()
 		return
 	}
 	m.parent.SetTitle(fmt.Sprintf("MCP 服务（%d server, %d tools）", len(mfst.Servers), mfst.TotalTools))
+	m.placeholder.Hide()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -252,6 +277,9 @@ func (m *mcpMenu) refresh() {
 		if item, ok := m.items[s.Name]; ok {
 			item.mi.SetTitle(title)
 			item.mi.SetTooltip(mcpServerTooltip(s))
+			// Re-enable: a server removed from mcp.json is disabled below, and
+			// adding it back must make the item clickable again.
+			item.mi.Enable()
 			continue
 		}
 		mi := m.parent.AddSubMenuItem(title, mcpServerTooltip(s))
@@ -300,7 +328,12 @@ func runServerItemClicks(mi *systray.MenuItem, stop <-chan struct{}, name string
 		case <-stop:
 			return
 		case <-mi.ClickedCh:
-			if err := newMCPAdminClient().post("/admin/servers/"+name+"/restart", nil); err != nil {
+			path, perr := mcpAdminActionPath(name, "restart")
+			if perr != nil {
+				mi.SetTooltip("restart failed: " + perr.Error())
+				continue
+			}
+			if err := newMCPAdminClient().post(path, nil); err != nil {
 				mi.SetTooltip("restart failed: " + err.Error())
 				continue
 			}

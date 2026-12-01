@@ -191,9 +191,22 @@ func runSeed() {
 		fmt.Fprintln(os.Stderr, "seed:", err)
 		os.Exit(1)
 	}
-	if added == 0 {
+	// The command policy is seeded too. `policy ls` tells an operator with an
+	// empty list to "run `sandrpod-tray seed`", and that used to install the
+	// hardlocks only — leaving the policy list empty and the advice wrong.
+	seededPolicy, err := permission.SeedCommandPolicyIfEmpty(store)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "seed command policy:", err)
+		os.Exit(1)
+	}
+	if added == 0 && !seededPolicy {
 		fmt.Println("permissions.json already has rules — refusing to overwrite (use `rules rm` first to start clean)")
 		return
 	}
-	fmt.Printf("seeded %d default hardlock entries\n", added)
+	if added > 0 {
+		fmt.Printf("seeded %d default hardlock entries\n", added)
+	}
+	if seededPolicy {
+		fmt.Println("installed the default command policy (deny + warn lists)")
+	}
 }

@@ -58,22 +58,72 @@ func LoadStore(path string) (*Store, error) {
 		return s, nil
 	}
 
+	snap, err := parseSnapshot(data, path)
+	if err != nil {
+		return nil, err
+	}
+	s.snap = snap
+	return s, nil
+}
+
+// parseSnapshot decodes and validates one permissions.json payload.
+func parseSnapshot(data []byte, path string) (Snapshot, error) {
 	var snap Snapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
-		return nil, fmt.Errorf("parse permissions store at %s: %w", path, err)
+		return Snapshot{}, fmt.Errorf("parse permissions store at %s: %w", path, err)
 	}
 
 	if snap.Version == 0 {
 		snap.Version = CurrentVersion
 	}
 	if snap.Version > CurrentVersion {
-		return nil, fmt.Errorf("permissions store version %d is newer than supported (%d) — please upgrade sandrpod", snap.Version, CurrentVersion)
+		return Snapshot{}, fmt.Errorf("permissions store version %d is newer than supported (%d) — please upgrade sandrpod", snap.Version, CurrentVersion)
 	}
 	if snap.Rules == nil {
 		snap.Rules = []Rule{}
 	}
+	return snap, nil
+}
+
+// Reload re-reads the store from disk, replacing the in-memory snapshot.
+//
+// permissions.json has several writers in different processes: this tray, the
+// sandrpod-agent (a "永久允许" prompt answer) and the CLI. A long-running tray
+// that only loaded at startup both showed a stale picture and, on its next
+// write, flushed that stale picture over everyone else's changes.
+func (s *Store) Reload() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			// Nothing on disk: another process may have not created it yet.
+			// Keep what we have rather than emptying the rules the user sees.
+			return nil
+		}
+		return fmt.Errorf("read permissions store: %w", err)
+	}
+	snap, err := parseSnapshot(data, s.path)
+	if err != nil {
+		return err
+	}
 	s.snap = snap
-	return s, nil
+	return nil
+}
+
+// IsHardlock reports whether path names a hardlocked rule, using the same
+// normalization RemoveRule applies ("~/.ssh/" and "~/.ssh" are one rule).
+func (s *Store) IsHardlock(path string) bool {
+	target := cleanRulePath(path)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.snap.Rules {
+		if r.Scope == ScopeHardlock && cleanRulePath(r.Path) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // Snapshot returns a deep copy of the current state. Safe to mutate.

@@ -18,6 +18,7 @@
 package audit
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -30,6 +31,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -79,6 +81,8 @@ type Uploader struct {
 
 	stop    chan struct{}
 	stopped chan struct{}
+	started atomic.Bool
+	stopOne sync.Once
 }
 
 // errNoCredential means the uploader has no credential to present yet.
@@ -126,32 +130,45 @@ func NewUploader(opts UploaderOptions) (*Uploader, error) {
 	return u, nil
 }
 
-// Start begins the background loop. Returns immediately.
+// Start begins the background loop. Returns immediately; a second call is a
+// no-op.
 func (u *Uploader) Start(ctx context.Context) {
-	go u.run(ctx)
+	if u.started.CompareAndSwap(false, true) {
+		go u.run(ctx)
+	}
 }
 
-// Stop signals the loop to halt and waits for it to drain.
+// Stop signals the loop to halt and waits for it to drain. Safe to call twice,
+// and safe before Start — it used to panic on the second call (double close)
+// and block forever when the loop had never been started.
 func (u *Uploader) Stop() {
-	close(u.stop)
-	<-u.stopped
+	u.stopOne.Do(func() { close(u.stop) })
+	if u.started.Load() {
+		<-u.stopped
+	}
 }
 
 func (u *Uploader) run(ctx context.Context) {
 	defer close(u.stopped)
+	// Two different waits: the normal poll interval, and an error backoff that
+	// starts at a second and doubles. Using one variable made the first error
+	// after a successful cycle wait 2×Interval (30s → 60s) instead of retrying
+	// promptly.
 	backoff := time.Second
 	for {
 		// One scan cycle: drain everything we can from the audit dir.
 		err := u.cycle(ctx)
+		wait := u.opts.Interval
 		if err != nil {
 			// Surface but do not crash; transient net failures are normal.
 			fmt.Fprintf(os.Stderr, "audit upload cycle error: %v (next retry in %s)\n", err, backoff)
+			wait = backoff
 			backoff *= 2
 			if backoff > u.opts.MaxBackoff {
 				backoff = u.opts.MaxBackoff
 			}
 		} else {
-			backoff = u.opts.Interval
+			backoff = time.Second // next failure starts its retry promptly again
 		}
 
 		select {
@@ -159,7 +176,7 @@ func (u *Uploader) run(ctx context.Context) {
 			return
 		case <-u.stop:
 			return
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -181,7 +198,25 @@ func (u *Uploader) cycle(ctx context.Context) error {
 			return err
 		}
 		if len(batch.Events) == 0 {
-			return nil
+			if fileToFinish == "" {
+				return nil
+			}
+			// A fully-read rotated file with nothing to send — empty, or every
+			// line corrupt — still has to be removed. Returning here left it as
+			// pendingFiles()[0] forever: every later file, active.log included,
+			// stopped being uploaded. Continue the loop so the next file is
+			// processed in this same cycle.
+			if err := os.Remove(fileToFinish); err != nil && !os.IsNotExist(err) {
+				fmt.Fprintf(os.Stderr, "audit upload: remove drained empty file %s: %v\n", fileToFinish, err)
+				return nil // do not spin on a file we cannot remove
+			}
+			u.mu.Lock()
+			u.cursor = cursorState{}
+			u.mu.Unlock()
+			if err := u.saveCursor(); err != nil {
+				fmt.Fprintf(os.Stderr, "audit upload: reset cursor after %s: %v\n", fileToFinish, err)
+			}
+			continue
 		}
 
 		if err := u.post(ctx, batch); err != nil {
@@ -247,12 +282,28 @@ func (u *Uploader) nextBatch() (batch Batch, target string, endOffset int64, fil
 	}
 	defer f.Close()
 
+	// A file that shrank below the committed offset was rotated and recreated
+	// (or truncated in place). Seeking past the end would silently sit there
+	// and lose every event written before the file grew past the old offset;
+	// re-read from the start instead. Delivery is at-least-once and the server
+	// dedupes by EventID.
+	if stat, serr := f.Stat(); serr == nil && startOffset > stat.Size() {
+		startOffset = 0
+		u.mu.Lock()
+		u.cursor = cursorState{File: target, Offset: 0}
+		u.mu.Unlock()
+	}
+
 	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
 		return Batch{}, "", 0, "", fmt.Errorf("seek: %w", err)
 	}
 
 	batch = Batch{Version: CurrentBatchVersion}
 	reader := newLineReader(f)
+	// A rotated file is closed and will never gain another byte, so a trailing
+	// partial line is final and must be consumed. On active.log the same bytes
+	// may still be mid-write, so they are left for the next cycle.
+	reader.final = isRotated(filepath.Base(target))
 	for len(batch.Events) < u.opts.BatchSize {
 		line, advance, err := reader.next()
 		if err == io.EOF {
@@ -417,41 +468,63 @@ func (u *Uploader) saveCursor() error {
 
 // lineReader returns NDJSON lines plus the byte advance (including the
 // trailing newline) so callers can update a file offset.
+//
+// It reads through a bufio.Reader with a fixed buffer: the previous version
+// allocated a fresh 4 KiB chunk per line and appended without limit, so one
+// corrupt line could grow the buffer until the process died.
 type lineReader struct {
-	r   io.Reader
-	buf []byte
+	br    *bufio.Reader
+	final bool // the file is closed and will never grow (rotated)
 }
 
+// maxAuditLine bounds one event line. An event is a few hundred bytes; a
+// megabyte is already far past "corrupt".
+const maxAuditLine = 1 << 20
+
 func newLineReader(r io.Reader) *lineReader {
-	return &lineReader{r: r, buf: make([]byte, 0, 4<<10)}
+	return &lineReader{br: bufio.NewReaderSize(r, 64<<10)}
 }
 
 // next reads up to and including the next \n. Returns the line WITHOUT the
 // trailing newline, the number of bytes consumed (line + newline), and any
-// error. EOF on a partial line returns io.EOF and no advance — partial
-// writes happen during rotation and we'd rather wait for the next cycle
-// than upload a truncated event.
+// error.
+//
+// EOF on a partial line returns io.EOF and no advance — partial writes happen
+// during rotation and for the active file we would rather wait for the next
+// cycle than upload a truncated event. For a rotated file the partial line is
+// final (nothing will ever complete it), so it is returned and consumed;
+// otherwise the file could never be drained and every later file would stall
+// behind it.
 func (l *lineReader) next() ([]byte, int, error) {
-	tmp := make([]byte, 4<<10)
-	for {
-		// Look for newline in existing buffer.
-		for i, b := range l.buf {
-			if b == '\n' {
-				line := append([]byte(nil), l.buf[:i]...)
-				l.buf = l.buf[i+1:]
-				return line, i + 1, nil
+	line, err := l.br.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		// Oversized line: discard the rest of it and report a line with no
+		// content, which the caller skips (unmarshal fails) and advances past.
+		consumed := len(line)
+		// Bounded discard: a line that never ends must not keep this call
+		// reading forever. Stopping mid-line is safe — the caller advances past
+		// these bytes and the remainder is discarded the same way next time.
+		for consumed < maxAuditLine {
+			more, e := l.br.ReadSlice('\n')
+			consumed += len(more)
+			if e == bufio.ErrBufferFull {
+				continue
 			}
-		}
-		n, err := l.r.Read(tmp)
-		if n > 0 {
-			l.buf = append(l.buf, tmp[:n]...)
-			continue
-		}
-		if err != nil {
-			if err == io.EOF && len(l.buf) > 0 {
-				// Partial line at EOF — leave it in buf, don't return it.
+			if e != nil {
+				return nil, 0, e
 			}
-			return nil, 0, err
+			break
 		}
+		return nil, consumed, nil
 	}
+	if err == io.EOF {
+		if l.final && len(line) > 0 {
+			return line, len(line), nil
+		}
+		return nil, 0, err
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	return line[:len(line)-1], len(line), nil
 }

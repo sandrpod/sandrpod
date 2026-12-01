@@ -10,6 +10,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Security
 
+- **Tray settings page: stored XSS, and every remove button broken.** From a
+  review of `cmd/sandrpod-tray` and `pkg/audit`: the rule and command-policy
+  rows spliced their value into an HTML attribute with `%q` — the Go quotes
+  closed the attribute (so every "移除" button was a JS syntax error) and the
+  path/command was never escaped, letting a crafted rule inject script into a
+  page that can grant permanent filesystem access. Values travel in escaped
+  `data-*` attributes now and the handlers read them from the dataset.
 - **Worker: a sandbox-level `NO_PROXY` disabled its egress proxy.** From a
   review of `pkg/poder` and `cmd/poder`: the enforced proxy variables are
   appended after the caller's env so duplicates lose, but `setupEgress` never
@@ -18,6 +25,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
   Both are set empty now, last.
 
 ### Fixed
+
+- **Tray and audit: stale rules overwritten, uploads wedged, rotations lost.**
+  From the same review:
+
+  - The tray loaded `permissions.json` once at startup. Rules the agent or the
+    CLI wrote later were invisible, and the next settings-page edit flushed the
+    stale snapshot back over them. Handlers reload before reading or
+    read-modify-writing, and the hardlock pre-check normalizes the path
+    (`~/.ssh/` used to skip the 403 and silently answer 204).
+  - The audit uploader stopped forever behind an empty or fully-corrupt rotated
+    file: `cycle` returned on an empty batch before deleting the drained file,
+    which stayed `pendingFiles()[0]`. It removes it and continues now. A
+    rotated file ending mid-line is drained (those bytes can never complete),
+    and a file that shrank below the cursor (rotated and recreated) is re-read
+    from the start instead of silently skipping everything after the old
+    offset.
+  - Rotation names were second-granular, so two rotations in one second
+    overwrote the first rotated file on Unix (losing audit records) and failed
+    on Windows; they carry nanoseconds and a collision suffix. A rotation that
+    fails after closing the active file leaves the recorder able to reopen it
+    instead of erroring forever, `Close` is idempotent, and `Record` after
+    `Close` fails instead of writing into a closed descriptor.
+  - `Uploader.Stop` panicked on a second call and blocked forever if the loop
+    was never started; both are safe now. The error backoff started at twice
+    the poll interval after a successful cycle (it reused the same variable);
+    it resets to a second. The line reader reuses one buffer and discards an
+    unbounded line in bounded chunks instead of growing until OOM.
+  - MCP server actions are allow-listed (`restart`/`disable`) and the server
+    name may not contain a path separator or name a relative directory, which
+    escaping alone does not stop. The tray menu's pause state restores itself
+    when the hour expires (it stayed on "恢复"), the countdown rounds up, the
+    "（未连接）" placeholder hides once connected, and a re-added server is
+    re-enabled. `seed` installs the default command policy it advertises,
+    POST bodies are size-capped, and the settings listener is closed on token
+    failure and on exit.
 
 - **Worker: container leaks, data loss on retry, and truncated commands.** From
   the same review:

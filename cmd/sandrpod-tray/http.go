@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"log"
 	"net/http"
 	"strings"
 
@@ -36,6 +37,7 @@ func httpIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	reloadStore()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
 	snap := runStore.Snapshot()
@@ -75,9 +77,13 @@ func renderPolicyRow(cmd, action string) string {
 	if action == "deny" {
 		cls = "scope-hardlock"
 	}
+	// The value travels in a data attribute, escaped for HTML, and the handler
+	// reads it from the dataset. %q in the onclick attribute was both a broken
+	// button (the Go quotes closed the HTML attribute) and a stored-XSS vector
+	// (the command text was spliced in unescaped).
 	return fmt.Sprintf(
-		`<tr class="%s"><td><span class="badge">%s</span></td><td><code>%s</code></td><td><button onclick="rmPolicy(%q)">移除</button></td></tr>`,
-		cls, html.EscapeString(action), html.EscapeString(cmd), cmd,
+		`<tr class="%s"><td><span class="badge">%s</span></td><td><code>%s</code></td><td><button data-cmd="%s" onclick="rmPolicy(this.dataset.cmd)">移除</button></td></tr>`,
+		cls, html.EscapeString(action), html.EscapeString(cmd), html.EscapeString(cmd),
 	)
 }
 
@@ -90,7 +96,7 @@ func httpPolicyUpsert(w http.ResponseWriter, r *http.Request) {
 		Command string `json:"command"`
 		Action  string `json:"action"` // "deny" or "warn"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(w, r, &body); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -98,6 +104,7 @@ func httpPolicyUpsert(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "command and action (deny|warn) required", http.StatusBadRequest)
 		return
 	}
+	reloadStore()
 	cur := runStore.Snapshot().CommandPolicy
 	// Match the CLI's upsert semantics: moving to one list removes from the other.
 	if body.Action == "deny" {
@@ -122,10 +129,11 @@ func httpPolicyRemove(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Command string `json:"command"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(w, r, &body); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
+	reloadStore()
 	cur := runStore.Snapshot().CommandPolicy
 	cur.Deny = removeStr(cur.Deny, body.Command)
 	cur.Warn = removeStr(cur.Warn, body.Command)
@@ -164,7 +172,9 @@ func renderRuleRow(r permission.Rule) string {
 	modeEsc := html.EscapeString(string(r.Mode))
 	noteEsc := html.EscapeString(r.Note)
 
-	rmBtn := fmt.Sprintf(`<button onclick="rmRule(%q)">移除</button>`, r.Path)
+	// data-path + escaped value, not %q inside the onclick attribute: see
+	// renderPolicyRow.
+	rmBtn := fmt.Sprintf(`<button data-path="%s" onclick="rmRule(this.dataset.path)">移除</button>`, pathEsc)
 	if r.Scope == permission.ScopeHardlock {
 		rmBtn = `<span class="locked" title="hardlock 不能从 GUI 移除，请使用命令行 sandrpod-tray unlock --i-understand-the-risk">🔒 命令行解锁</span>`
 	}
@@ -185,8 +195,32 @@ func renderSessionRow(r permission.Rule) string {
 	)
 }
 
+// reloadStore refreshes the in-memory snapshot from permissions.json.
+//
+// The tray is not the file's only writer: the agent persists prompt answers and
+// the CLI edits rules/hardlocks, in other processes. Every handler reads or
+// read-modify-writes this store, so it refreshes first — otherwise the page
+// shows stale rules and the next write flushes that stale snapshot over the
+// agent's and CLI's changes. A reload failure keeps the cached snapshot (the
+// page still works, and a mutation will report its own write error).
+func reloadStore() {
+	if runStore == nil {
+		return
+	}
+	if err := runStore.Reload(); err != nil {
+		log.Printf("settings: reload permissions.json: %v", err)
+	}
+}
+
+// decodeBody decodes one small JSON request body with a hard size cap.
+func decodeBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	return json.NewDecoder(r.Body).Decode(dst)
+}
+
 // httpSnapshot returns the live snapshot as JSON for any future SPA upgrade.
 func httpSnapshot(w http.ResponseWriter, r *http.Request) {
+	reloadStore()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(runStore.Snapshot())
 }
@@ -201,7 +235,7 @@ func httpRuleAdd(w http.ResponseWriter, r *http.Request) {
 		Path string `json:"path"`
 		Mode string `json:"mode"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(w, r, &body); err != nil {
 		http.Error(w, "invalid json: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -216,6 +250,7 @@ func httpRuleAdd(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "mode must be r, w, or rw", http.StatusBadRequest)
 		return
 	}
+	reloadStore()
 	if err := runStore.AddPermanentRule(permission.Rule{Path: body.Path, Mode: mode}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -234,18 +269,20 @@ func httpRuleRemove(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeBody(w, r, &body); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 
 	// Pre-check that the targeted rule isn't a hardlock so we can return a
-	// dedicated 403 instead of a silent no-op.
-	for _, ru := range runStore.Snapshot().Rules {
-		if ru.Path == body.Path && ru.Scope == permission.ScopeHardlock {
-			http.Error(w, "cannot remove hardlock from GUI; use `sandrpod-tray unlock --i-understand-the-risk`", http.StatusForbidden)
-			return
-		}
+	// dedicated 403 instead of a silent no-op. IsHardlock normalizes the path
+	// the way RemoveRule does: comparing raw strings let "~/.ssh/" skip this
+	// check and RemoveRule then kept the hardlock, answering 204 as if it had
+	// been removed.
+	reloadStore()
+	if runStore.IsHardlock(body.Path) {
+		http.Error(w, "cannot remove hardlock from GUI; use `sandrpod-tray unlock --i-understand-the-risk`", http.StatusForbidden)
+		return
 	}
 	if err := runStore.RemoveRule(body.Path, false); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

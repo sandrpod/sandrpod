@@ -43,6 +43,7 @@ var (
 	runStore       *permission.Store
 	runIPC         *permission.IPCServer
 	runHTTPAddr    atomic.Value // string, set after HTTP server binds
+	runHTTPServer  atomic.Value // *http.Server, shut down on exit
 	runPausedUntil atomic.Value // time.Time, zero when not paused
 
 	// activeNotifier is replaced when the user pauses prompts so any
@@ -135,6 +136,7 @@ func startHTTP() error {
 	}
 	token, err := randSessionToken()
 	if err != nil {
+		_ = lis.Close()
 		return fmt.Errorf("mint tray session token: %w", err)
 	}
 	mux := http.NewServeMux()
@@ -152,6 +154,7 @@ func startHTTP() error {
 		Handler:           trayAuth(token, mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	runHTTPServer.Store(srv)
 	go func() {
 		if err := srv.Serve(lis); err != nil && err != http.ErrServerClosed {
 			log.Printf("HTTP server: %v", err)

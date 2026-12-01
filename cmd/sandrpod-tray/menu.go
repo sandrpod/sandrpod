@@ -10,6 +10,7 @@ package main
 
 import (
 	"log"
+	"net/http"
 	"time"
 
 	"github.com/getlantern/systray"
@@ -32,7 +33,6 @@ func onTrayReady() {
 
 	statusItem := systray.AddMenuItem(statusLabel(), "IPC server status")
 	statusItem.Disable()
-	go refreshStatusLoop(statusItem)
 
 	systray.AddSeparator()
 
@@ -44,6 +44,7 @@ func onTrayReady() {
 	resume := systray.AddMenuItem("恢复", "立即结束暂停状态")
 	resume.Hide()
 	systray.AddSeparator()
+	go refreshStatusLoop(statusItem, pause, resume)
 
 	// MCP transport bridge submenu — talks to the agent over a local
 	// unix socket. Gracefully shows "未连接" when the agent isn't running.
@@ -95,6 +96,12 @@ func onTrayExit() {
 	if runIPC != nil {
 		runIPC.Stop()
 	}
+	// Close the settings server too: systray.Quit ends the process, but a
+	// listener left to process teardown keeps the port (and the token-gated
+	// routes) alive for as long as shutdown takes.
+	if srv, ok := runHTTPServer.Load().(*http.Server); ok && srv != nil {
+		_ = srv.Close()
+	}
 	log.Println("sandrpod-tray exiting")
 }
 
@@ -102,20 +109,53 @@ func onTrayExit() {
 // each menu refresh. Kept as a function so we can extend later (e.g. show
 // "暂停中 (剩 12 分钟)").
 func statusLabel() string {
-	if pausedUntil, ok := runPausedUntil.Load().(time.Time); ok && !pausedUntil.IsZero() && time.Now().Before(pausedUntil) {
-		mins := int(time.Until(pausedUntil).Minutes())
-		return "○ 暂停中（剩 " + itoa(mins) + " 分钟）"
+	if !pauseActive() {
+		return "● 在线"
 	}
-	return "● 在线"
+	until, _ := runPausedUntil.Load().(time.Time)
+	d := time.Until(until)
+	// Round up: "剩 0 分钟" for the last sixty seconds of a pause reads as
+	// "expired" while prompts are still being denied.
+	mins := int((d + time.Minute - 1) / time.Minute)
+	if mins < 0 {
+		mins = 0
+	}
+	return "○ 暂停中（剩 " + itoa(mins) + " 分钟）"
 }
 
-// refreshStatusLoop ticks the status row so paused-countdown stays current
-// without forcing the user to close/reopen the menu.
-func refreshStatusLoop(item *systray.MenuItem) {
+// pauseActive reports whether the pause window is currently in effect.
+func pauseActive() bool {
+	until, ok := runPausedUntil.Load().(time.Time)
+	return ok && !until.IsZero() && time.Now().Before(until)
+}
+
+// refreshStatusLoop ticks the status row so the pause countdown stays current,
+// and restores the menu when the hour expires. Without the latter the menu kept
+// showing "恢复" after the pause had ended on its own, so the user could not
+// pause again without restarting the tray.
+func refreshStatusLoop(item, pause, resume *systray.MenuItem) {
 	t := time.NewTicker(15 * time.Second)
 	defer t.Stop()
+	shown := pauseActive()
 	for range t.C {
+		active := pauseActive()
+		if !active {
+			// Drop the expired stamp so nothing reads it as "paused".
+			if until, ok := runPausedUntil.Load().(time.Time); ok && !until.IsZero() {
+				runPausedUntil.Store(time.Time{})
+			}
+		}
 		item.SetTitle(statusLabel())
+		if active != shown {
+			shown = active
+			if active {
+				pause.Hide()
+				resume.Show()
+			} else {
+				resume.Hide()
+				pause.Show()
+			}
+		}
 	}
 }
 

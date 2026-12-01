@@ -20,6 +20,9 @@ package audit
 
 import (
 	"bufio"
+	crand "crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -40,10 +43,11 @@ type Recorder struct {
 	dir      string
 	maxBytes int64
 
-	mu   sync.Mutex
-	file *os.File
-	w    *bufio.Writer
-	size int64
+	mu     sync.Mutex
+	file   *os.File
+	w      *bufio.Writer
+	size   int64
+	closed bool
 }
 
 // Options configures a Recorder.
@@ -120,6 +124,17 @@ func (r *Recorder) Record(ev Event) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return fmt.Errorf("record: recorder is closed")
+	}
+	if r.w == nil {
+		// A rotation that failed after closing the old file (or a disk-full
+		// reopen) leaves no handle; try to reopen rather than refusing writes
+		// for the rest of the process.
+		if err := r.openActive(); err != nil {
+			return fmt.Errorf("record: reopen audit log: %w", err)
+		}
+	}
 
 	// Rotation check happens BEFORE write so the active file never crosses
 	// maxBytes by more than one event's worth.
@@ -155,24 +170,55 @@ func (r *Recorder) rotateLocked() error {
 	if err := r.file.Close(); err != nil {
 		return fmt.Errorf("close before rotate: %w", err)
 	}
-	rotated := filepath.Join(r.dir, fmt.Sprintf("audit-%s.log", time.Now().UTC().Format("20060102-150405")))
+	// From here the active file is closed; do not leave r.file pointing at it,
+	// or every later Record writes to a closed descriptor. A failure reopens
+	// the active file so the recorder keeps working (and retries rotation on
+	// the next record).
+	r.file, r.w = nil, nil
+
+	// Nanosecond precision plus a collision suffix. The name used to be
+	// second-granular; two rotations in one second made os.Rename silently
+	// overwrite the first rotated file on Unix (losing that batch of audit
+	// records) and fail on Windows.
+	base := filepath.Join(r.dir, "audit-"+time.Now().UTC().Format("20060102-150405.000000000"))
+	rotated := base + ".log"
+	for i := 2; ; i++ {
+		if _, statErr := os.Stat(rotated); os.IsNotExist(statErr) {
+			break
+		}
+		// '~' sorts after '.', so a suffixed file still comes after the base
+		// name in pendingFiles' chronological sort.
+		rotated = fmt.Sprintf("%s~%d.log", base, i)
+	}
 	if err := os.Rename(r.activePath(), rotated); err != nil {
+		if rerr := r.openActive(); rerr != nil {
+			return fmt.Errorf("rotate: %w (reopen active log failed too: %v)", err, rerr)
+		}
 		return fmt.Errorf("rotate: %w", err)
 	}
-	return r.openActive()
+	if err := r.openActive(); err != nil {
+		return fmt.Errorf("reopen active log after rotate: %w", err)
+	}
+	return nil
 }
 
-// Close flushes and closes the active file. Safe to call once.
+// Close flushes and closes the active file. Safe to call more than once.
 func (r *Recorder) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var err error
 	if r.w != nil {
 		_ = r.w.Flush()
 	}
 	if r.file != nil {
-		return r.file.Close()
+		err = r.file.Close()
 	}
-	return nil
+	// Clear the handles: a second Close must not close a recycled descriptor,
+	// and Record after Close must fail visibly rather than write into a closed
+	// file.
+	r.file, r.w = nil, nil
+	r.closed = true
+	return err
 }
 
 // Dir returns the audit directory path (used by uploader for discovery).
@@ -183,12 +229,12 @@ func (r *Recorder) Dir() string { return r.dir }
 // (crypto/rand wrapped through a small helper) gives us collision-resistant
 // IDs for event volumes orders of magnitude beyond what we expect.
 func newEventID() string {
-	const hex = "0123456789abcdef"
-	var b [32]byte
-	for i := 0; i < 16; i++ {
-		x := randByte()
-		b[2*i] = hex[x>>4]
-		b[2*i+1] = hex[x&0x0f]
+	var raw [16]byte
+	if _, err := crand.Read(raw[:]); err != nil {
+		// crypto/rand failing means the machine is in a far worse state than
+		// audit-ID uniqueness; the timestamp keeps the ID from being constant
+		// and dedup still detects a collision.
+		binary.LittleEndian.PutUint64(raw[:8], uint64(time.Now().UnixNano()))
 	}
-	return string(b[:])
+	return hex.EncodeToString(raw[:])
 }
