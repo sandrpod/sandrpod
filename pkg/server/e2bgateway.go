@@ -943,7 +943,8 @@ func (d e2bDeps) snapshotSandbox(sb *podpkg.SandboxInfo, image string) (string, 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
-	url := "http://poder/sandboxes/" + url.PathEscape(sb.Name) + "/snapshot?image=" + url.QueryEscape(image)
+	url := "http://poder/sandboxes/" + url.PathEscape(sb.Name) + "/snapshot?image=" + url.QueryEscape(image) +
+		"&owner=" + url.QueryEscape(sb.Owner)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
 	if err != nil {
 		return "", err
@@ -966,13 +967,14 @@ func (d e2bDeps) snapshotSandbox(sb *podpkg.SandboxInfo, image string) (string, 
 	return out.Image, nil
 }
 
-// ownedSnapshotSources returns the routing keys of sandboxes this identity may
-// snapshot. An unknown source (an image left by a deleted sandbox) is visible
-// to an admin/operator identity only.
-func (b *e2bSandboxBackend) ownsSource(ident, source string) bool {
+// ownsSource reports whether ident may see a snapshot committed from source.
+// When the source sandbox is gone (deleted after the snapshot, the usual case),
+// the owner the worker recorded on the image decides; an image with no owner
+// recorded is visible to an admin/operator identity only.
+func (b *e2bSandboxBackend) ownsSource(ident, source, owner string) bool {
 	sb, ok := b.d.sandboxes.Get(source)
 	if !ok {
-		return ident == ""
+		return ident == "" || (owner != "" && owner == ident)
 	}
 	return b.owns(ident, sb)
 }
@@ -1006,6 +1008,7 @@ func (b *e2bSandboxBackend) snapshotRows(ident string) []e2bSnapshotRow {
 			Snapshots []struct {
 				Image     string `json:"image"`
 				Source    string `json:"source"`
+				Owner     string `json:"owner"`
 				CreatedAt int64  `json:"created_at"`
 			} `json:"snapshots"`
 		}
@@ -1016,7 +1019,7 @@ func (b *e2bSandboxBackend) snapshotRows(ident string) []e2bSnapshotRow {
 			continue
 		}
 		for _, s := range payload.Snapshots {
-			if !b.ownsSource(ident, s.Source) || seen[s.Image] {
+			if !b.ownsSource(ident, s.Source, s.Owner) || seen[s.Image] {
 				continue
 			}
 			seen[s.Image] = true

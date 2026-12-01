@@ -431,6 +431,7 @@ func startFleetReapers(ctx context.Context, stores podpkg.Stores, tunnelStore *t
 type snapshotRow struct {
 	Image     string `json:"image"`
 	Source    string `json:"source"`
+	Owner     string `json:"-"` // for scoping only; not shown to the caller
 	PoderID   string `json:"poder_id"`
 	CreatedAt int64  `json:"created_at"`
 	SizeBytes int64  `json:"size_bytes"`
@@ -465,6 +466,7 @@ func listWorkerSnapshots(ctx context.Context, poderStore podpkg.PoderRepository,
 			Snapshots []struct {
 				Image     string `json:"image"`
 				Source    string `json:"source"`
+				Owner     string `json:"owner"`
 				CreatedAt int64  `json:"created_at"`
 				SizeBytes int64  `json:"size_bytes"`
 			} `json:"snapshots"`
@@ -473,7 +475,7 @@ func listWorkerSnapshots(ctx context.Context, poderStore podpkg.PoderRepository,
 		resp.Body.Close()
 		cancel()
 		for _, sn := range payload.Snapshots {
-			out = append(out, snapshotRow{Image: sn.Image, Source: sn.Source, PoderID: pdr.ID, CreatedAt: sn.CreatedAt, SizeBytes: sn.SizeBytes})
+			out = append(out, snapshotRow{Image: sn.Image, Source: sn.Source, Owner: sn.Owner, PoderID: pdr.ID, CreatedAt: sn.CreatedAt, SizeBytes: sn.SizeBytes})
 		}
 	}
 	return out
@@ -1386,7 +1388,7 @@ func NewWithContext(ctx context.Context, cfg Config, stores podpkg.Stores, tunne
 			if !ident.IsAdmin() {
 				allowed := map[string]bool{}
 				for _, sn := range listWorkerSnapshots(r.Context(), poderStore, tunnelStore) {
-					if sn.Image == image && canAccessSnapshot(ident, sn.Source, sandboxStore) {
+					if sn.Image == image && canAccessSnapshot(ident, sn.Source, sn.Owner, sandboxStore) {
 						allowed[sn.PoderID] = true
 					}
 				}
@@ -1466,7 +1468,7 @@ func NewWithContext(ctx context.Context, cfg Config, stores podpkg.Stores, tunne
 			// Scope by the sandbox that produced the image: its filesystem, its
 			// owner. Without this every authenticated tenant saw — and the DELETE
 			// above removed — every snapshot on the fleet.
-			if !canAccessSnapshot(ident, sn.Source, sandboxStore) {
+			if !canAccessSnapshot(ident, sn.Source, sn.Owner, sandboxStore) {
 				continue
 			}
 			seen[sn.Image] = true
@@ -2035,7 +2037,7 @@ func NewWithContext(ctx context.Context, cfg Config, stores podpkg.Stores, tunne
 			if r.URL.RawQuery != "" {
 				targetURL += "?" + r.URL.RawQuery
 			}
-			proxyHTTPStreaming(t, r, targetURL, w, platformCredentialCheck(cfg))
+			proxyHTTPStreaming(t, r, targetURL, w, platformCredentialCheck(r.Context(), cfg))
 			return
 		}
 
@@ -2258,10 +2260,12 @@ func NewWithContext(ctx context.Context, cfg Config, stores podpkg.Stores, tunne
 				if !ok {
 					return
 				}
-				targetURL := "http://poder/sandboxes/" + name + "/snapshot"
-				if r.URL.RawQuery != "" {
-					targetURL += "?" + r.URL.RawQuery
-				}
+				// The owner rides along so the image stays attributable once the
+				// sandbox is deleted; it is set here, overriding anything the
+				// caller put in the query.
+				q := r.URL.Query()
+				q.Set("owner", sb.Owner)
+				targetURL := "http://poder/sandboxes/" + name + "/snapshot?" + q.Encode()
 				proxyHTTP(t, r, targetURL, w)
 				return
 			}
@@ -3023,7 +3027,16 @@ func isPlatformBearer(v string, isPlatform func(string) bool) bool {
 // platformCredentialCheck returns a predicate that reports whether a raw token
 // is a credential this server accepted. Used only to decide what NOT to forward
 // into a sandbox.
-func platformCredentialCheck(cfg Config) func(string) bool {
+//
+// ctx is the request being proxied. The probe below carries it because an
+// embedding authenticator may decide from what earlier middleware attached to
+// the request: the hosted build accepts an OAuth access token only when its
+// gate has put the checked grant on the context, so a context-less probe was
+// told "not a credential" and the token went into the sandbox.
+func platformCredentialCheck(ctx context.Context, cfg Config) func(string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return func(tok string) bool {
 		if tok == "" {
 			return false
@@ -3040,11 +3053,11 @@ func platformCredentialCheck(cfg Config) func(string) bool {
 		if cfg.Authenticator == nil {
 			return false
 		}
-		probe := &http.Request{
+		probe := (&http.Request{
 			Method: http.MethodGet,
 			URL:    &url.URL{},
 			Header: http.Header{"Authorization": []string{"Bearer " + tok}},
-		}
+		}).WithContext(ctx)
 		id, err := cfg.Authenticator.Authenticate(probe)
 		return err == nil && id.Name != ""
 	}

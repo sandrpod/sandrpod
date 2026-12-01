@@ -340,7 +340,7 @@ func (denyingAdmission) Admit(context.Context, Identity, *podpkg.CreateSandboxRe
 // authenticated with, while still passing the per-sandbox MCP bearer through.
 func TestDropPlatformAuthorization(t *testing.T) {
 	cfg := Config{Token: "platform-token"}
-	check := platformCredentialCheck(cfg)
+	check := platformCredentialCheck(context.Background(), cfg)
 
 	h := http.Header{}
 	h.Set("Authorization", "Bearer platform-token")
@@ -379,7 +379,7 @@ func (a embeddingAuthenticator) Authenticate(r *http.Request) (Identity, error) 
 // check must ask the configured authenticator, or that build's platform bearer
 // is forwarded into the sandbox.
 func TestPlatformCredentialCheckCustomAuthenticator(t *testing.T) {
-	check := platformCredentialCheck(Config{Authenticator: embeddingAuthenticator{token: "embed-token"}})
+	check := platformCredentialCheck(context.Background(), Config{Authenticator: embeddingAuthenticator{token: "embed-token"}})
 	if !check("embed-token") {
 		t.Fatal("a custom scheme's credential was not recognised")
 	}
@@ -388,5 +388,32 @@ func TestPlatformCredentialCheckCustomAuthenticator(t *testing.T) {
 	}
 	if check("") {
 		t.Fatal("the empty token was treated as a platform credential")
+	}
+}
+
+type ctxMarkKey struct{}
+
+// ctxAuthenticator accepts its token only when earlier middleware marked the
+// request — the shape of the hosted build's OAuth gate.
+type ctxAuthenticator struct{ token string }
+
+func (a ctxAuthenticator) Authenticate(r *http.Request) (Identity, error) {
+	if r.Header.Get("Authorization") == "Bearer "+a.token && r.Context().Value(ctxMarkKey{}) != nil {
+		return Identity{Name: "oauth-user", Role: RoleUser}, nil
+	}
+	return Identity{}, ErrUnauthenticated
+}
+
+// The probe carries the proxied request's context, so a credential that only
+// authenticates with what middleware attached (an OAuth grant) is still
+// recognised and kept out of the sandbox.
+func TestPlatformCredentialCheckUsesRequestContext(t *testing.T) {
+	cfg := Config{Authenticator: ctxAuthenticator{token: "oat_x"}}
+	marked := context.WithValue(context.Background(), ctxMarkKey{}, true)
+	if !platformCredentialCheck(marked, cfg)("oat_x") {
+		t.Fatal("a context-bound credential was not recognised with its request's context")
+	}
+	if platformCredentialCheck(context.Background(), cfg)("oat_x") {
+		t.Fatal("the context-bound credential was recognised without the mark")
 	}
 }

@@ -359,7 +359,8 @@ func main() {
 				if imageName == "" {
 					imageName = "sandrpod-snapshot/" + sandboxName + ":latest"
 				}
-				ref, err := p.SnapshotPod(ctx, pod.ID, imageName)
+				// The control plane sets owner; it is not the caller's to choose.
+				ref, err := p.SnapshotPod(ctx, pod.ID, imageName, r.URL.Query().Get("owner"))
 				if err != nil {
 					http.Error(w, fmt.Sprintf("Failed to snapshot sandbox: %v", err), http.StatusInternalServerError)
 					return

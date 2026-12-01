@@ -215,22 +215,39 @@ func TestCanAccessSnapshot(t *testing.T) {
 	bob := Identity{Name: "workspace:bob", Role: RoleUser}
 	admin := Identity{Name: "root", Role: RoleAdmin}
 
-	if !canAccessSnapshot(alice, "sb-a", memory.Sandboxes) {
+	if !canAccessSnapshot(alice, "sb-a", "", memory.Sandboxes) {
 		t.Fatal("the owner could not see a snapshot of her own sandbox")
 	}
-	if canAccessSnapshot(bob, "sb-a", memory.Sandboxes) {
+	if canAccessSnapshot(bob, "sb-a", "", memory.Sandboxes) {
 		t.Fatal("another tenant saw a snapshot of alice's sandbox")
 	}
-	if !canAccessSnapshot(admin, "sb-a", memory.Sandboxes) {
+	if !canAccessSnapshot(admin, "sb-a", "", memory.Sandboxes) {
 		t.Fatal("an admin was refused")
 	}
-	if canAccessSnapshot(alice, "deleted-source", memory.Sandboxes) {
+	if canAccessSnapshot(alice, "deleted-source", "", memory.Sandboxes) {
 		t.Fatal("an orphaned image was exposed to a non-admin")
 	}
-	if !canAccessSnapshot(admin, "deleted-source", memory.Sandboxes) {
+	if !canAccessSnapshot(admin, "deleted-source", "", memory.Sandboxes) {
 		t.Fatal("an admin could not see an orphaned image")
 	}
-	if canAccessSnapshot(Identity{}, "sb-a", memory.Sandboxes) {
+	if canAccessSnapshot(Identity{}, "sb-a", "", memory.Sandboxes) {
 		t.Fatal("an identity-less caller was allowed")
+	}
+
+	// The source sandbox deleted after the snapshot — the usual case — leaves
+	// the owner the worker recorded on the image to decide.
+	if !canAccessSnapshot(alice, "deleted-source", "workspace:alice", memory.Sandboxes) {
+		t.Fatal("alice lost her snapshot when its sandbox was deleted")
+	}
+	if canAccessSnapshot(bob, "deleted-source", "workspace:alice", memory.Sandboxes) {
+		t.Fatal("bob saw alice's orphaned snapshot")
+	}
+	// A live source record outranks the label: the label cannot hand another
+	// tenant's sandbox snapshot to whoever it names.
+	if canAccessSnapshot(bob, "sb-a", "workspace:bob", memory.Sandboxes) {
+		t.Fatal("an owner label overrode the source sandbox's owner")
+	}
+	if canAccessSnapshot(Identity{Name: "worker", Role: RoleWorker, Tenant: "alice"}, "deleted-source", "worker", memory.Sandboxes) {
+		t.Fatal("a worker identity was allowed")
 	}
 }

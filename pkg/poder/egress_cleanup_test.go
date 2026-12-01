@@ -35,10 +35,15 @@ func TestEgressCleanupTargets_EmptyFieldsFallBack(t *testing.T) {
 
 // The proxy variables are appended after the caller's env, so these entries are
 // what wins. NO_PROXY=* from the caller (or inherited) otherwise survives and
-// every request skips the proxy — and the credential masking it performs.
-func TestEgressEnv_ClearsNoProxy(t *testing.T) {
+// every request skips the proxy — and the credential masking it performs. The
+// pinned value is loopback only: the sandbox's own local services must not be
+// sent to a proxy that refuses loopback.
+func TestEgressEnv_PinsNoProxyToLoopback(t *testing.T) {
 	env := egressEnv("http://sandbox:tok@proxy:3128", "socks5://sandbox:tok@proxy:1080")
-	want := map[string]bool{"NO_PROXY=": false, "no_proxy=": false}
+	want := map[string]bool{
+		"NO_PROXY=localhost,127.0.0.1,::1": false,
+		"no_proxy=localhost,127.0.0.1,::1": false,
+	}
 	for _, kv := range env {
 		if _, ok := want[kv]; ok {
 			want[kv] = true

@@ -31,7 +31,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
   appended after the caller's env so duplicates lose, but `setupEgress` never
   wrote `NO_PROXY`/`no_proxy` — a caller-supplied `NO_PROXY=*` survived and every
   request skipped the proxy, which is also the credential-masking boundary.
-  Both are set empty now, last.
+  Both are pinned to `localhost,127.0.0.1,::1`, last: loopback is the
+  container's own namespace and never leaves it, and sent to the proxy (which
+  refuses loopback) it broke `curl localhost:…` inside a walled sandbox.
 
 ### Fixed
 
@@ -296,6 +298,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
     authenticated key could list and delete another tenant's image. Both are
     scoped to the sandbox the image was committed from now (admin bypasses),
     and a non-admin's delete is narrowed to the workers holding their own copy.
+    Because the usual reason to snapshot is to delete the sandbox and keep the
+    image, the worker also records the owner on the image
+    (`sandrpod.snapshot-owner`, sent by the control plane — never taken from the
+    caller — and always written so a base image cannot pass one on); with the
+    source record gone, that owner decides. Snapshots committed by an older
+    worker carry no owner and stay admin-only once their sandbox is deleted.
   - `GET /api/v1/sandboxes/stream` replayed every request header into the
     worker, including `X-Sandrpod-Token` and `Authorization`; the WebSocket
     relay did the same with a raw request head. The worker binary is controlled
@@ -304,7 +312,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
     platform credentials; the streaming proxy keeps only a Bearer that is *not*
     a platform credential (the MCP token the in-sandbox bridge needs). An
     embedding build's own credential scheme is consulted too, so its bearer is
-    not mistaken for the sandbox's.
+    not mistaken for the sandbox's — with the proxied request's context, since
+    such a scheme may only accept a token that its middleware vetted (the
+    hosted build's OAuth access tokens).
   - The MCP surface spliced tool-supplied sandbox and context names into REST
     paths with escaping alone. `url.PathEscape` leaves `.` and `..` unchanged
     and the mux cleans the path before routing, so `sandbox: ".."` addressed a

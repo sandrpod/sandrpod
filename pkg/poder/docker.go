@@ -596,11 +596,17 @@ func (p *DockerPoder) snapshotSource(ctx context.Context, imageName string) stri
 	return info.Config.Labels["sandrpod.snapshot-of"]
 }
 
+// snapshotOwnerLabel records who owned the sandbox a snapshot was taken from.
+const snapshotOwnerLabel = "sandrpod.snapshot-owner"
+
 // SnapshotInfo describes one snapshot image as the console needs it.
 type SnapshotInfo struct {
-	Image     string `json:"image"`
-	Tag       string `json:"tag"`
-	Source    string `json:"source"` // sandbox it was committed from
+	Image  string `json:"image"`
+	Tag    string `json:"tag"`
+	Source string `json:"source"` // sandbox it was committed from
+	// Owner is the source sandbox's owner when the snapshot was taken (empty
+	// for snapshots committed before this was recorded).
+	Owner     string `json:"owner,omitempty"`
 	CreatedAt int64  `json:"created_at"`
 	SizeBytes int64  `json:"size_bytes"`
 }
@@ -623,7 +629,7 @@ func (p *DockerPoder) SnapshotImages(ctx context.Context) ([]SnapshotInfo, error
 				continue
 			}
 			out = append(out, SnapshotInfo{
-				Image: tag, Tag: tag, Source: src,
+				Image: tag, Tag: tag, Source: src, Owner: img.Labels[snapshotOwnerLabel],
 				CreatedAt: img.Created, SizeBytes: img.Size,
 			})
 		}
@@ -987,7 +993,7 @@ func WorkspaceVolumeName(sandboxName string) string {
 // SnapshotPod commits the pod's container to a new image (docker commit) and
 // returns the resulting image reference. imageName may be "repo:tag"; if it has
 // no tag, Docker applies :latest.
-func (p *DockerPoder) SnapshotPod(ctx context.Context, podID, imageName string) (string, error) {
+func (p *DockerPoder) SnapshotPod(ctx context.Context, podID, imageName, owner string) (string, error) {
 	if imageName == "" {
 		return "", fmt.Errorf("snapshot image name is required")
 	}
@@ -1011,7 +1017,12 @@ func (p *DockerPoder) SnapshotPod(ctx context.Context, podID, imageName string) 
 	// mounted volumes, so a fork from this image starts with an EMPTY /workspace
 	// unless the create path copies the source volume across. The label is how
 	// it knows which one to copy.
-	changes := []string{}
+	// The owner label is how the control plane keeps a snapshot visible to its
+	// tenant after the sandbox it came from is deleted (the usual reason to
+	// take one). It is always written, empty when unknown: a committed image
+	// inherits its base image's labels, and a base image carrying someone
+	// else's owner must not pass that on.
+	changes := []string{"LABEL " + snapshotOwnerLabel + "=" + strconv.Quote(owner)}
 	if info, err := p.dockerClient.ContainerInspect(ctx, podID); err == nil {
 		if src := info.Config.Labels["sandrpod/sandbox-name"]; src != "" {
 			changes = append(changes, "LABEL sandrpod.snapshot-of="+src)

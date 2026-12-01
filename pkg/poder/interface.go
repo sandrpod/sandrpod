@@ -139,7 +139,10 @@ type Poder interface {
 
 	// SnapshotPod commits the pod's current state to a new image, returning the
 	// image reference (name:tag or image ID).
-	SnapshotPod(ctx context.Context, podID, imageName string) (string, error)
+	// owner is the sandbox's owner as the control plane knows it; it is written
+	// on the image so the snapshot stays attributable after the sandbox record
+	// is gone.
+	SnapshotPod(ctx context.Context, podID, imageName, owner string) (string, error)
 
 	// Remote execution
 	ExecuteCommand(ctx context.Context, podID, command string) (*CommandResult, error)

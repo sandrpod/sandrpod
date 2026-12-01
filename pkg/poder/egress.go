@@ -631,16 +631,24 @@ func egressToken() (string, error) {
 // egressEnv is the proxy wiring appended after the caller's env: on a duplicate
 // key the later entry wins, so these are the values the sandbox actually sees.
 //
-// NO_PROXY / no_proxy are deliberately included (and empty): without them a
+// NO_PROXY / no_proxy are deliberately included: without them a
 // caller-supplied NO_PROXY=* survives the merge and every request skips the
 // proxy. The proxy is also the credential-masking boundary, so a bypassed
 // connection is an unmasked one.
+//
+// They are pinned to loopback, not emptied. Loopback is this container's own
+// network namespace — a dev server, a kernel, the toolbox — and never leaves
+// it, so it has nothing to mask. Sent through the proxy instead (which runs in
+// another container and refuses loopback), `curl localhost:3000` inside a
+// walled sandbox failed.
+const egressNoProxy = "localhost,127.0.0.1,::1"
+
 func egressEnv(proxyURL, socksURL string) []string {
 	return []string{
 		"HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
 		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL,
 		"ALL_PROXY=" + socksURL, "all_proxy=" + socksURL,
-		"NO_PROXY=", "no_proxy=",
+		"NO_PROXY=" + egressNoProxy, "no_proxy=" + egressNoProxy,
 		"NODE_USE_ENV_PROXY=1",
 	}
 }

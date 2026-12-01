@@ -396,20 +396,26 @@ func canAccessJob(id Identity, j *podpkg.Job) bool {
 // canAccessSnapshot reports whether id may see or delete a snapshot image
 // committed from `source` (the routing key of the sandbox that made it). A
 // snapshot is a copy of that sandbox's filesystem, so it is scoped like the
-// sandbox it came from. An image whose source record is gone has no tenant to
-// scope it, so only an admin may touch it.
-func canAccessSnapshot(id Identity, source string, sandboxes podpkg.SandboxRepository) bool {
+// sandbox it came from.
+//
+// The usual reason to take a snapshot is to delete the sandbox and keep the
+// image, so the source record is often gone. Then `owner` decides: the worker
+// records it on the image from what the control plane sent at snapshot time
+// (never from the caller). An image with neither — committed before the owner
+// was recorded — has no tenant to scope it, so only an admin may touch it.
+func canAccessSnapshot(id Identity, source, owner string, sandboxes podpkg.SandboxRepository) bool {
 	if id.IsAdmin() {
 		return true
 	}
-	if sandboxes == nil || id.Name == "" {
+	if id.Name == "" || id.IsWorker() {
 		return false
 	}
-	sb, ok := sandboxes.Get(source)
-	if !ok {
-		return false
+	if sandboxes != nil {
+		if sb, ok := sandboxes.Get(source); ok {
+			return canAccessSandbox(id, sb)
+		}
 	}
-	return canAccessSandbox(id, sb)
+	return owner != "" && owner == id.Name
 }
 
 // resolveSandboxRef maps what a URL or query says — a routing key, or a display
