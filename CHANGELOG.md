@@ -10,6 +10,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Security
 
+- **The macOS consent dialog was an AppleScript injection.** `quoteAS` escaped
+  the quote but not the backslash, which is also an escape character in
+  AppleScript: a prompt path or reason containing `\"` closed the string and the
+  rest ran as AppleScript in the agent's process — host-side code execution,
+  outside the sandbox and the gate. Backslashes are doubled first now, CRLF/CR
+  line breaks are normalised, and the builder has tests.
+- **The mandatory write-deny matched case-sensitively.** `.GIT/hooks/pre-commit`
+  and `.git/CONFIG` were not denied on APFS or NTFS (the comparison was
+  exact-case for directories and `.git`-relative files), so an agent could plant
+  a git hook through a case variation. The rules, the walk that renders them
+  into the OS sandbox, and the walk for git directories all fold case now, and a
+  worktree's `.git` *file* is protected like the directory (it used to be
+  missed entirely).
+
 - **An egress allow-list entry `*.example.com` matched `evilexample.com`.** The
   rule is stored as `.example.com` (the leading dot is the label boundary), but
   the matcher stripped the first byte again before the suffix test, so any
@@ -20,6 +34,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Fixed
 
+- **Permissions, sandbox and prompts: session grants, races and platform
+  details.** From a review of `pkg/permission`, `pkg/sandbox`, `pkg/notify`:
+
+  - Session grants were keyed by path alone. Two AI sessions granting the same
+    path overwrote each other, and within one session `r` then `w` replaced the
+    rule instead of widening it to `rw`. Keyed by (path, session) now, widening
+    within a session.
+  - `SetAuditSink` replaced an interface field that every decision read: a data
+    race, despite the comment promising otherwise. Guarded with an RWMutex.
+  - The audit record used the path as the caller spelled it; a hardlock hit
+    through a symlink was recorded as the symlink. The canonical path is
+    recorded.
+  - The Seatbelt DNS rule used `(remote unix-socket …)` — not an SBPL
+    operation — against the symlinked `/var` path, so with `ProxyOnlyPort` the
+    profile could fail to compile or break all DNS. It is
+    `(literal "/private/var/run/mDNSResponder")`, as Apple's own profiles write
+    it.
+  - Linux prompts reported a context-driven kill as "unexpected exit -1"
+    instead of `PromptTimeout` (the ctx check sat behind the exit-code check);
+    zenity rendered sandbox-supplied text as Pango markup; and kdialog told a
+    PTY request its third button was "永久允许" while returning a permanent
+    grant — the manager downgrades it, but the dialog lied. `--no-markup` and a
+    mode-aware legend are in place.
+  - The Windows legend contained a literal `` `r`n`r`n `` (PowerShell escapes
+    inside a single-quoted literal are text); it uses real CRLFs.
+  - `IPCClient.Ask` returned a denial-plus-error when its deadline fired instead
+    of `PromptTimeout`, and a context cancelled without a deadline could not
+    unblock the read at all. Both now surface as a timeout.
+  - `RemoveRule` compared the raw path, so `~/.ssh/` did not remove `~/.ssh`;
+    store mutations are rolled back in memory when the write fails; the bwrap
+    wrapper script quotes the relay log path like every other argument.
 - **Egress: four things that broke or leaked while running.** From a review of
   `pkg/egress`:
 

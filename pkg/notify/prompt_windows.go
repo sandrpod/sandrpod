@@ -79,7 +79,9 @@ func (p *WindowsPrompter) Ask(ctx context.Context, req permission.Request) (perm
 	if req.Mode == permission.ModeExec {
 		yesMeaning = "本会话允许"
 	}
-	legend := "[是 = " + yesMeaning + "]  [否 = 允许本次]  [取消 = 拒绝]`r`n`r`n"
+	// Real CRLFs, not the PowerShell escapes: the text is interpolated into a
+	// single-quoted literal below, where `r`n is printed verbatim.
+	legend := "[是 = " + yesMeaning + "]  [否 = 允许本次]  [取消 = 拒绝]\r\n\r\n"
 	body := legend + buildPromptBody(req)
 
 	// All single-quoted strings in PowerShell are literal — only doubled

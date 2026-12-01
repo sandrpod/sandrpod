@@ -114,6 +114,18 @@ func (c *IPCClient) Ask(ctx context.Context, req Request) (PromptResponse, error
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
+	// A context cancelled without a deadline has to interrupt the read as well:
+	// scanner.Scan() blocks on the connection, not on the context. Closing the
+	// deadline is how the read is woken without racing the scanner.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.SetDeadline(time.Now())
+		case <-stopWatch:
+		}
+	}()
 
 	wire := ipcRequest{
 		Op:        "ask",
@@ -134,7 +146,14 @@ func (c *IPCClient) Ask(ctx context.Context, req Request) (PromptResponse, error
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 0, 4096), 64*1024)
 	if !scanner.Scan() {
-		if err := scanner.Err(); err != nil {
+		err := scanner.Err()
+		// A timed-out prompt is PromptTimeout, not an error: the caller turns it
+		// into "the user did not answer" and keeps the model-facing reason.
+		var ne net.Error
+		if ctx.Err() != nil || (err != nil && errors.As(err, &ne) && ne.Timeout()) {
+			return PromptTimeout, nil
+		}
+		if err != nil {
 			return PromptDeny, fmt.Errorf("read ipc response: %w", err)
 		}
 		return PromptDeny, errors.New("ipc connection closed before response")

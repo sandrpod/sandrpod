@@ -114,7 +114,7 @@ func (b *Bwrap) Command(policy Policy, path string, args []string) (string, []st
 			`if [ ! -e %s ] || ! kill -0 "$relay_pid" 2>/dev/null; then `+
 			`echo "sandrpod: the egress relay did not start (see %s)" >&2; exit 125; fi; exec "$@"`,
 		q(r.BinaryInSandbox), q(r.Listen), q(socketIn), q(ready), q(relayLog),
-		q(ready), q(ready), relayLog)
+		q(ready), q(ready), q(relayLog))
 	full := append(bwrapArgs, "--", "/bin/sh", "-c", script, "sh", path)
 	full = append(full, args...)
 	return b.binary(), full, nil

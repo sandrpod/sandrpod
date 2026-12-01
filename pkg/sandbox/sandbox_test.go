@@ -266,6 +266,14 @@ func TestBuildSeatbeltProfile_ProxyOnlyPort(t *testing.T) {
 	if strings.Contains(profile, "(allow network-outbound)\n") {
 		t.Errorf("the broad outbound allow must not survive narrowing:\n%s", profile)
 	}
+	// DNS still works under the narrowing: mDNSResponder's unix socket, in the
+	// form Apple's own profiles use (a literal with the resolved path).
+	if !strings.Contains(profile, `(allow network-outbound (literal "/private/var/run/mDNSResponder"))`) {
+		t.Errorf("DNS must stay reachable through mDNSResponder:\n%s", profile)
+	}
+	if strings.Contains(profile, "(remote unix-socket") {
+		t.Errorf("(remote unix-socket …) is not an SBPL operation:\n%s", profile)
+	}
 
 	none, err := BuildSeatbeltProfile(Policy{WorkDir: work, NetworkNone: true})
 	if err != nil {

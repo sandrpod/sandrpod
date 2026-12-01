@@ -62,7 +62,13 @@ type Manager struct {
 	notifier Notifier
 	workDir  string
 	homeDir  string
-	audit    AuditSink
+
+	// audit is read on every decision and replaced by SetAuditSink from the
+	// agent's startup path. Guarded: the comment on SetAuditSink promises a
+	// concurrent replacement is safe, and an unguarded interface field is a
+	// data race (and can tear on a 32-bit build).
+	auditMu sync.RWMutex
+	audit   AuditSink
 
 	// promptMu serializes prompts so the human only sees one dialog at a time
 	// even if multiple sandbox sessions hit unmapped paths simultaneously.
@@ -78,7 +84,9 @@ func (m *Manager) SetAuditSink(s AuditSink) {
 	if s == nil {
 		s = noopAuditSink{}
 	}
+	m.auditMu.Lock()
 	m.audit = s
+	m.auditMu.Unlock()
 }
 
 // Options configures a new Manager.
@@ -117,15 +125,28 @@ func NewManager(opts Options) (*Manager, error) {
 
 // recordDecision is a single chokepoint for audit emission so we can never
 // forget a code path.
-func (m *Manager) recordDecision(source string, dec Decision, req Request) {
+// auditSink returns the installed sink (never nil: the zero behaviour is
+// noopAuditSink). Taking it under the lock is what makes SetAuditSink safe
+// against every reader, not just recordDecision.
+func (m *Manager) auditSink() AuditSink {
+	m.auditMu.RLock()
+	defer m.auditMu.RUnlock()
 	if m.audit == nil {
+		return noopAuditSink{}
+	}
+	return m.audit
+}
+
+func (m *Manager) recordDecision(source string, dec Decision, req Request) {
+	sink := m.auditSink()
+	if sink == nil {
 		return
 	}
 	decisionStr := string(dec.Action)
 	if decisionStr == "" {
 		decisionStr = "unknown"
 	}
-	m.audit.Record(source, decisionStr, req.Path, string(req.Mode), req.Caller, req.SessionID,
+	sink.Record(source, decisionStr, req.Path, string(req.Mode), req.Caller, req.SessionID,
 		dec.Reason, dec.ModelReason, "")
 }
 
@@ -143,6 +164,15 @@ func (m *Manager) checkInternal(ctx context.Context, req Request) Decision {
 // callers / tests that pass a non-resolved path (e.g. a path under a symlink
 // like macOS's /var → /private/var) still get correct work_dir matching.
 func (m *Manager) Check(ctx context.Context, req Request) Decision {
+	// Canonicalize here, not only inside checkBody: the audit record names the
+	// path the decision was made about, and "~/.ssh" reached through a symlink
+	// must be recorded as the real target, which is the path the hardlock
+	// matched.
+	if req.Path != "" {
+		if canonical, err := canonicalize(req.Path); err == nil {
+			req.Path = canonical
+		}
+	}
 	dec := m.checkBody(ctx, req)
 	m.recordDecision("path", dec, req)
 	return dec
@@ -316,10 +346,11 @@ func (m *Manager) CheckExec(code string) ExecDecision {
 
 	// Emit warns regardless of final decision so admins see the full
 	// risk surface even when the same code is also blocked by a deny.
+	// The sink is taken once for the whole decision, so a SetAuditSink that
+	// lands mid-call cannot split one decision across two sinks.
+	sink := m.auditSink()
 	for _, w := range warns {
-		if m.audit != nil {
-			m.audit.Record("exec", "warn", "", "", "", "", w.Token, "", w.Command)
-		}
+		sink.Record("exec", "warn", "", "", "", "", w.Token, "", w.Command)
 	}
 
 	if hasDeny && deny != nil {
@@ -329,16 +360,12 @@ func (m *Manager) CheckExec(code string) ExecDecision {
 			Warns:  warns,
 			Deny:   deny,
 		}
-		if m.audit != nil {
-			m.audit.Record("exec", "deny", "", "", "", "", dec.Reason,
-				fmt.Sprintf("%s is on the command deny list; choose a different tool or ask the user", deny.Command),
-				deny.Command)
-		}
+		sink.Record("exec", "deny", "", "", "", "", dec.Reason,
+			fmt.Sprintf("%s is on the command deny list; choose a different tool or ask the user", deny.Command),
+			deny.Command)
 		return dec
 	}
-	if m.audit != nil {
-		m.audit.Record("exec", "allow", "", "", "", "", "", "", "")
-	}
+	sink.Record("exec", "allow", "", "", "", "", "", "", "")
 	return ExecDecision{Action: ActionAllow, Warns: warns}
 }
 
@@ -350,18 +377,16 @@ func (m *Manager) CheckExec(code string) ExecDecision {
 // "deny" — because the run is allowed, so an audit entry claiming it was
 // blocked would be false. It never blocks.
 func (m *Manager) AuditExecOnly(code string) {
-	if m.audit == nil {
-		return
-	}
+	sink := m.auditSink()
 	warns, deny, hasDeny := CheckCommandPolicy(m.store.Snapshot().CommandPolicy, code)
 	for _, w := range warns {
-		m.audit.Record("exec", "warn", "", "", "", "", w.Token, "", w.Command)
+		sink.Record("exec", "warn", "", "", "", "", w.Token, "", w.Command)
 	}
 	if hasDeny && deny != nil {
-		m.audit.Record("exec", "warn", "", "", "", "", "deny-listed token permitted (code-interpreter is audit-only)", "", deny.Command)
+		sink.Record("exec", "warn", "", "", "", "", "deny-listed token permitted (code-interpreter is audit-only)", "", deny.Command)
 		return
 	}
-	m.audit.Record("exec", "allow", "", "", "", "", "", "", "")
+	sink.Record("exec", "allow", "", "", "", "", "", "", "")
 }
 
 // CheckPTY asks the human for consent before opening an interactive PTY

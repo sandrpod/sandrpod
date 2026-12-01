@@ -80,10 +80,16 @@ func IsMandatoryDenied(path string) bool {
 	}
 	// Directory rules: match on the trailing path segments so ".git/hooks/x"
 	// and "/any/depth/.git/hooks/x" are both caught without a full walk.
+	//
+	// Case-folded: macOS (APFS) and Windows (NTFS) resolve ".GIT/hooks/x" to
+	// the same file, so an exact-case compare here is a way around the deny.
+	// On a case-sensitive filesystem the fold only ever over-denies a path that
+	// differs from a protected one by case, which is the safe direction.
 	sep := string(filepath.Separator)
+	lower := strings.ToLower(clean)
 	for _, d := range dangerousDirs {
-		suffix := sep + d
-		if strings.HasSuffix(clean, suffix) || strings.Contains(clean, suffix+sep) {
+		suffix := strings.ToLower(sep + d)
+		if strings.HasSuffix(lower, suffix) || strings.Contains(lower, suffix+sep) {
 			return true
 		}
 	}
@@ -96,7 +102,7 @@ func IsMandatoryDenied(path string) bool {
 		}
 	}
 	for _, f := range dangerousFilesInGit {
-		if strings.HasSuffix(clean, sep+f) {
+		if strings.HasSuffix(lower, strings.ToLower(sep+f)) {
 			return true
 		}
 	}
@@ -148,16 +154,18 @@ func MandatoryDenyPaths(root string, depth int) []string {
 
 		name := d.Name()
 		if d.IsDir() {
+			// Case-folded: the OS sandbox mounts over the path it is given, and
+			// ".GIT/hooks" is the same file on APFS and NTFS.
 			switch {
-			case name == ".git":
+			case strings.EqualFold(name, ".git"):
 				// Descend: hooks and config live inside.
 				return nil
-			case name == ".vscode", name == ".idea":
+			case strings.EqualFold(name, ".vscode"), strings.EqualFold(name, ".idea"):
 				out = append(out, path)
 				return fs.SkipDir
 			}
 			// .claude/commands and .claude/agents are two levels down.
-			if name == ".claude" {
+			if strings.EqualFold(name, ".claude") {
 				for _, sub := range []string{"commands", "agents"} {
 					p := filepath.Join(path, sub)
 					if _, err := os.Lstat(p); err == nil {
@@ -175,6 +183,13 @@ func MandatoryDenyPaths(root string, depth int) []string {
 				out = append(out, path)
 				return nil
 			}
+		}
+		// A .git *file* is a worktree/submodule pointer; writing it repoints
+		// the repository. gitDirsUnder collects these too, but the walk sees
+		// them first and the OS sandbox needs the concrete path.
+		if strings.EqualFold(base, ".git") {
+			out = append(out, path)
+			return nil
 		}
 		// .git/hooks and .git/config are collected by gitDirsUnder below, which
 		// matches the .git directory itself. An inline "contains /.git" test
@@ -217,9 +232,13 @@ func gitDirsUnder(root string, depth int) []string {
 			}
 			return nil
 		}
-		if d.IsDir() && d.Name() == ".git" {
+		if strings.EqualFold(d.Name(), ".git") {
+			// A .git *file* is a worktree or submodule pointer; writing it
+			// repoints the repository, so it is as protected as the directory.
 			out = append(out, path)
-			return fs.SkipDir
+			if d.IsDir() {
+				return fs.SkipDir
+			}
 		}
 		return nil
 	})

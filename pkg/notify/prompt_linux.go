@@ -86,6 +86,9 @@ func (p *LinuxPrompter) askZenity(ctx context.Context, bin string, req permissio
 
 	args := []string{
 		"--question",
+		// The body carries a sandbox-supplied path and reason, and Pango markup
+		// is on by default: "<" or "&" in either would reformat or drop text.
+		"--no-markup",
 		"--title=" + p.AppTitle,
 		"--text=" + body,
 		"--ok-label=允许本次",
@@ -111,12 +114,15 @@ func (p *LinuxPrompter) askZenity(ctx context.Context, bin string, req permissio
 	if err == nil {
 		return permission.PromptAllowOnce, nil
 	}
+	// Checked before the exit-code branch: a context-driven kill is also an
+	// *exec.ExitError (signal: killed, ExitCode -1), so testing it afterwards
+	// reported a timeout as "unexpected exit -1".
+	if ctx.Err() != nil {
+		return permission.PromptTimeout, nil
+	}
 	exitErr := &exec.ExitError{}
 	if !errors.As(err, &exitErr) {
-		// Process failed to start, was killed by our ctx, etc.
-		if ctx.Err() != nil {
-			return permission.PromptTimeout, nil
-		}
+		// Process failed to start, etc.
 		return permission.PromptDeny, fmt.Errorf("zenity failed: %v: %s", err, stderr.String())
 	}
 	switch exitErr.ExitCode() {
@@ -148,7 +154,15 @@ func (p *LinuxPrompter) askZenity(ctx context.Context, bin string, req permissio
 // recent versions but are inconsistent across distros), so we add an
 // explicit legend at the top of the prompt body explaining the mapping.
 func (p *LinuxPrompter) askKDialog(ctx context.Context, bin string, req permission.Request) (permission.PromptResponse, error) {
-	legend := "[Yes = 永久允许]  [No = 允许本次]  [Cancel = 拒绝]\n\n"
+	// PTY consent is session-scoped (see manager.CheckPTY): the button has to
+	// say so, or the user clicks "永久允许" and gets eight hours.
+	yesMeaning := "永久允许"
+	yesResponse := permission.PromptAllowPermanent
+	if req.Mode == permission.ModeExec {
+		yesMeaning = "本会话允许"
+		yesResponse = permission.PromptAllowSession
+	}
+	legend := "[Yes = " + yesMeaning + "]  [No = 允许本次]  [Cancel = 拒绝]\n\n"
 	body := legend + buildPromptBody(req)
 
 	cmd := exec.CommandContext(ctx, bin,
@@ -161,13 +175,14 @@ func (p *LinuxPrompter) askKDialog(ctx context.Context, bin string, req permissi
 	err := cmd.Run()
 	if err == nil {
 		// Yes button — kdialog returns 0
-		return permission.PromptAllowPermanent, nil
+		return yesResponse, nil
+	}
+	// Before the exit-code branch: a context kill is an *exec.ExitError too.
+	if ctx.Err() != nil {
+		return permission.PromptTimeout, nil
 	}
 	exitErr := &exec.ExitError{}
 	if !errors.As(err, &exitErr) {
-		if ctx.Err() != nil {
-			return permission.PromptTimeout, nil
-		}
 		return permission.PromptDeny, fmt.Errorf("kdialog failed: %v: %s", err, stderr.String())
 	}
 	switch exitErr.ExitCode() {

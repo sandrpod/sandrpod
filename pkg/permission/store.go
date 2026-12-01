@@ -80,14 +80,44 @@ func LoadStore(path string) (*Store, error) {
 func (s *Store) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	// JSON round-trip is the cheapest deep-copy we can rely on for a small
-	// struct that's already JSON-serializable.
+	return s.snapshotLocked()
+}
+
+// snapshotLocked is Snapshot for a caller that already holds s.mu.
+func (s *Store) snapshotLocked() Snapshot {
+	// The struct is small and already JSON-serializable, so copying the slices
+	// is a sufficient deep copy.
 	out := s.snap
 	out.Rules = append([]Rule(nil), s.snap.Rules...)
 	out.SessionGrants = append([]Rule(nil), s.snap.SessionGrants...)
 	out.CommandPolicy.Deny = append([]string(nil), s.snap.CommandPolicy.Deny...)
 	out.CommandPolicy.Warn = append([]string(nil), s.snap.CommandPolicy.Warn...)
 	return out
+}
+
+// commit applies fn to the snapshot and persists it. If the write fails the
+// in-memory state is rolled back: an in-memory grant the file does not have
+// would license the next Check while the employee believes nothing changed.
+func (s *Store) commit(fn func()) error {
+	return s.commitIf(func() bool { fn(); return true })
+}
+
+// commitIf is commit for a mutation that may turn out to be a no-op: fn
+// reports whether it changed anything, and an unchanged snapshot is not
+// rewritten (a periodic purge would otherwise touch the file and its
+// UpdatedAt every time it ran).
+func (s *Store) commitIf(fn func() bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.snapshotLocked()
+	if !fn() {
+		return nil
+	}
+	if err := s.flushLocked(); err != nil {
+		s.snap = before
+		return err
+	}
+	return nil
 }
 
 // AddPermanentRule persists a permanent grant. If a rule with the same path
@@ -98,10 +128,9 @@ func (s *Store) AddPermanentRule(r Rule) error {
 	if r.GrantedAt.IsZero() {
 		r.GrantedAt = time.Now()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snap.Rules = upsertRule(s.snap.Rules, r)
-	return s.flushLocked()
+	return s.commit(func() {
+		s.snap.Rules = upsertRule(s.snap.Rules, r)
+	})
 }
 
 // AddSessionRule persists a session-scoped grant tied to a sandbox session.
@@ -111,24 +140,25 @@ func (s *Store) AddSessionRule(r Rule) error {
 	if r.GrantedAt.IsZero() {
 		r.GrantedAt = time.Now()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snap.SessionGrants = upsertRule(s.snap.SessionGrants, r)
-	return s.flushLocked()
+	return s.commit(func() {
+		// Keyed by path AND session: two sessions may hold different grants for
+		// the same path, and one must not overwrite the other. Within one
+		// session the modes widen (r then w becomes rw).
+		s.snap.SessionGrants = upsertSessionRule(s.snap.SessionGrants, r)
+	})
 }
 
 // AddHardlock writes an entry that the manager will treat as deny-with-no-prompt.
 // Hardlocks can only be removed via the CLI unlock flow (see manager).
 func (s *Store) AddHardlock(path string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snap.Rules = upsertRule(s.snap.Rules, Rule{
-		Path:      cleanRulePath(path),
-		Mode:      "deny",
-		Scope:     ScopeHardlock,
-		GrantedAt: time.Now(),
+	return s.commit(func() {
+		s.snap.Rules = upsertRule(s.snap.Rules, Rule{
+			Path:      cleanRulePath(path),
+			Mode:      "deny",
+			Scope:     ScopeHardlock,
+			GrantedAt: time.Now(),
+		})
 	})
-	return s.flushLocked()
 }
 
 // cleanRulePath normalizes a stored rule path so a trailing slash, `.`, or `..`
@@ -148,51 +178,50 @@ func cleanRulePath(p string) string {
 // false (so it cannot accidentally drop a hardlock), and only the CLI unlock
 // command passes true.
 func (s *Store) RemoveRule(path string, removeHardlock bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := s.snap.Rules[:0]
-	for _, r := range s.snap.Rules {
-		if r.Path == path {
-			if r.Scope == ScopeHardlock && !removeHardlock {
-				out = append(out, r)
-				continue
+	// The same normalization the writers use: "~/.ssh/" and "~/.ssh" name one
+	// rule, and removing with the other spelling must not silently do nothing.
+	target := cleanRulePath(path)
+	return s.commit(func() {
+		out := s.snap.Rules[:0]
+		for _, r := range s.snap.Rules {
+			if cleanRulePath(r.Path) == target {
+				if r.Scope == ScopeHardlock && !removeHardlock {
+					out = append(out, r)
+					continue
+				}
+				continue // drop
 			}
-			continue // drop
+			out = append(out, r)
 		}
-		out = append(out, r)
-	}
-	s.snap.Rules = out
-	return s.flushLocked()
+		s.snap.Rules = out
+	})
 }
 
 // PurgeExpiredSessions removes session grants whose ExpiresAt has passed
 // or whose SessionID matches one of the supplied terminated IDs.
 func (s *Store) PurgeExpiredSessions(now time.Time, terminated map[string]bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := s.snap.SessionGrants[:0]
-	for _, r := range s.snap.SessionGrants {
-		if !r.ExpiresAt.IsZero() && now.After(r.ExpiresAt) {
-			continue
+	return s.commitIf(func() bool {
+		out := s.snap.SessionGrants[:0]
+		for _, r := range s.snap.SessionGrants {
+			if !r.ExpiresAt.IsZero() && now.After(r.ExpiresAt) {
+				continue
+			}
+			if terminated != nil && terminated[r.SessionID] {
+				continue
+			}
+			out = append(out, r)
 		}
-		if terminated != nil && terminated[r.SessionID] {
-			continue
+		if len(out) == len(s.snap.SessionGrants) {
+			return false // nothing expired: no write, no UpdatedAt churn
 		}
-		out = append(out, r)
-	}
-	if len(out) == len(s.snap.SessionGrants) {
-		return nil // nothing changed; skip disk write
-	}
-	s.snap.SessionGrants = out
-	return s.flushLocked()
+		s.snap.SessionGrants = out
+		return true
+	})
 }
 
 // SetCommandPolicy replaces the deny/warn lists.
 func (s *Store) SetCommandPolicy(p CommandPolicy) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snap.CommandPolicy = p
-	return s.flushLocked()
+	return s.commit(func() { s.snap.CommandPolicy = p })
 }
 
 // flushLocked writes the snapshot to disk atomically.
@@ -247,6 +276,20 @@ func upsertRule(rules []Rule, r Rule) []Rule {
 		if existing.Scope == ScopePermanent && r.Scope == ScopePermanent {
 			r.Mode = unionMode(existing.Mode, r.Mode)
 		}
+		rules[i] = r
+		return rules
+	}
+	return append(rules, r)
+}
+
+// upsertSessionRule is upsertRule for session grants, keyed by (path, session).
+// A rule without a session id falls back to path-only, as before.
+func upsertSessionRule(rules []Rule, r Rule) []Rule {
+	for i, existing := range rules {
+		if existing.Path != r.Path || existing.SessionID != r.SessionID {
+			continue
+		}
+		r.Mode = unionMode(existing.Mode, r.Mode)
 		rules[i] = r
 		return rules
 	}

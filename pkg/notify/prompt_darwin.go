@@ -137,18 +137,25 @@ func (p *MacPrompter) Ask(ctx context.Context, req permission.Request) (permissi
 
 // quoteAS escapes a Go string into an AppleScript string literal.
 //
-// AppleScript strings are wrapped in straight double-quotes; backslash is NOT
-// special, but " must be doubled and we use \r/\n notation by reconstructing
-// via concatenation. We keep this simple by replacing " with "" and converting
-// newlines into AppleScript `& return &` concatenation, which is the standard
-// idiom for multi-line dialog text.
+// Backslash IS an escape character in AppleScript ("\"" is a quote, "\\" a
+// backslash), so it has to be doubled first and only then the quotes escaped.
+// Doing it the other way round turned the input `\"` into `\\"`, which
+// AppleScript reads as a literal backslash followed by the end of the string —
+// the rest of the caller's text then ran as AppleScript. The path and reason in
+// a prompt come from the sandbox, so that was host-side code execution.
+//
+// Newlines become `& return &` concatenation, which is how a dialog renders
+// multiple lines.
 func quoteAS(s string) string {
-	// Split on \n and join with the AppleScript newline operator so the dialog
-	// renders multiple lines correctly (osascript treats literal \n inside the
-	// string as an opaque character, not a line break).
+	// One line break per line: a CRLF (or a lone CR) would otherwise render
+	// an extra blank line or an opaque character.
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	parts := strings.Split(s, "\n")
 	for i, part := range parts {
-		parts[i] = `"` + strings.ReplaceAll(part, `"`, `\"`) + `"`
+		part = strings.ReplaceAll(part, `\`, `\\`)
+		part = strings.ReplaceAll(part, `"`, `\"`)
+		parts[i] = `"` + part + `"`
 	}
 	return strings.Join(parts, " & return & ")
 }

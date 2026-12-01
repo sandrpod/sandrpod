@@ -121,8 +121,11 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 			sbplString(fmt.Sprintf("localhost:%d", policy.ProxyOnlyPort))))
 		// DNS goes through mDNSResponder over a unix socket; without this the
 		// narrowing also breaks name resolution, and every failure looks like
-		// "the network is down".
-		b.WriteString("(allow network-outbound (remote unix-socket \"/var/run/mDNSResponder\"))\n")
+		// "the network is down". The operation is (literal …) — that is how
+		// Apple's own profiles spell a unix-socket endpoint — and the path must
+		// be the resolved one: /var is a symlink to /private/var and Seatbelt
+		// matches the real path.
+		b.WriteString("(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n")
 		// A local server (a dev server, a Jupyter kernel) is not egress: let it
 		// listen, since the proxy is about where traffic goes.
 		b.WriteString("(allow network-bind (local ip \"localhost:*\"))\n")
