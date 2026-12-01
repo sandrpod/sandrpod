@@ -366,3 +366,54 @@ func TestJobStore_SortQueue_SwapTriggered(t *testing.T) {
 		}
 	}
 }
+
+// The queue and the map must name the same object. UpdateJob replaced only the
+// map entry, so PollJobs (queue) kept seeing the old status — a completed job
+// was re-delivered — and PruneJobs never removed it.
+func TestJobStore_UpdateReachesTheQueue(t *testing.T) {
+	s := NewJobStore()
+	j := &Job{ID: "j1", Type: JobTypeCreateSandbox, Status: JobStatusPending,
+		CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := s.AddJob(j); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateJob("j1", func(x *Job) { x.Status = JobStatusCompleted }); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := s.PollJobs(0, 10)
+	if len(pending) != 0 {
+		t.Fatalf("PollJobs returned a completed job: %+v", pending)
+	}
+
+	// And the pruner can see the terminal status through the queue.
+	if _, err := s.PruneJobs(time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.GetJob("j1"); ok {
+		t.Fatal("a completed job survived PruneJobs")
+	}
+}
+
+// The claim is a compare-and-swap under one lock, and it stores the caller's
+// `now` rather than time.Now().
+func TestJobStore_ClaimJobIsAtomicAndKeepsNow(t *testing.T) {
+	s := NewJobStore()
+	old := time.Now().Add(-time.Hour)
+	j := &Job{ID: "j1", Type: JobTypeCreateSandbox, Status: JobStatusPending,
+		CreatedAt: old, UpdatedAt: old}
+	if err := s.AddJob(j); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	claimed, err := s.ClaimJob("j1", old, now)
+	if err != nil || !claimed {
+		t.Fatalf("ClaimJob = (%v, %v), want (true, nil)", claimed, err)
+	}
+	got, _ := s.GetJob("j1")
+	if !got.UpdatedAt.Equal(now) {
+		t.Fatalf("claim stored %v, want the caller's %v", got.UpdatedAt, now)
+	}
+	if claimed, _ := s.ClaimJob("j1", old, time.Now()); claimed {
+		t.Fatal("a second claim with the stale timestamp succeeded")
+	}
+}

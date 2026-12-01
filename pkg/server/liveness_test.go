@@ -77,11 +77,18 @@ func fakeTunnel(t *testing.T, id string) *tunnel.PoderTunnel {
 // markStale pushes a record's heartbeat into the past without waiting.
 func markStale(t *testing.T, ps podpkg.PoderRepository, id string) {
 	t.Helper()
-	p, ok := ps.Get(id)
+	// Get returns a copy (a live pointer raced with Heartbeat), so the record
+	// has to be changed through the store. The in-memory store is what these
+	// liveness tests use.
+	mem, ok := ps.(*store.MemPoderRepo)
 	if !ok {
-		t.Fatal("record missing")
+		t.Fatalf("markStale needs the in-memory store, got %T", ps)
 	}
-	p.LastHeartbeat = time.Now().Add(-time.Hour)
+	if err := mem.PoderStore.Update(id, func(p *podpkg.PoderInfo) {
+		p.LastHeartbeat = time.Now().Add(-time.Hour)
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // sweepOnce runs the sweep body once, so the test does not wait for a ticker.

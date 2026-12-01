@@ -514,3 +514,18 @@ func TestWSConn_EndToEndYamux(t *testing.T) {
 		t.Fatalf("got status=%d body=%q, want 200/ok", resp.StatusCode, string(body))
 	}
 }
+
+// StreamClient used to be built lazily under sync.Once while Close read the
+// field without that synchronisation. This pins the pair together under -race.
+func TestPoderTunnel_StreamClientConcurrentWithClose(t *testing.T) {
+	tun, cleanup := newTunnelPair(t, "race", okHandler())
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); _ = tun.StreamClient() }()
+		go func() { defer wg.Done(); _ = tun.Close() }()
+	}
+	wg.Wait()
+}

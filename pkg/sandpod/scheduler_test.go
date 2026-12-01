@@ -711,3 +711,25 @@ func TestWorkerTokenFor_FallsBackWhenNoMinterOrNoSecret(t *testing.T) {
 		t.Fatalf("token = %q, want none", tok)
 	}
 }
+
+// A cancelled create (client gone, shutdown) must not keep the scheduler
+// sleeping out the whole registration window.
+func TestWaitForPoderRegistration_HonoursContext(t *testing.T) {
+	mock := &mockPoderRepo{
+		selectBestForFn: func(string, string, []string, string) (*PoderInfo, error) {
+			return nil, fmt.Errorf("no available poder found")
+		},
+	}
+	s := NewScheduler(mock, "", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	got := s.waitForPoderRegistration(ctx, "aws", "us-east-1", time.Hour, time.Minute, nil, "")
+	if got != nil {
+		t.Fatalf("returned a worker after cancellation: %+v", got)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("waited %v after cancellation", elapsed)
+	}
+}

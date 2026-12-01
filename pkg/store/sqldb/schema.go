@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     storage_mb     INTEGER NOT NULL DEFAULT 0,
     private_ports  INTEGER NOT NULL DEFAULT 0,
     runtime        TEXT    NOT NULL DEFAULT '',
+    desktop        INTEGER NOT NULL DEFAULT 0,
+    gpu            INTEGER NOT NULL DEFAULT 0,
     created_at     DATETIME NOT NULL,
     last_activity  DATETIME NOT NULL
 );
@@ -85,6 +87,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     type           TEXT    NOT NULL DEFAULT '',
     status         TEXT    NOT NULL DEFAULT 'PENDING',
     sandbox_name   TEXT    NOT NULL DEFAULT '',
+    -- The sandbox row's routing key. SandboxName is the tenant-scoped display
+    -- name, which is not unique across owners; resume and cancel go by this.
+    routing_id     TEXT    NOT NULL DEFAULT '',
     sandbox_id     TEXT    NOT NULL DEFAULT '',
     region         TEXT    NOT NULL DEFAULT '',
     provider_type  TEXT    NOT NULL DEFAULT '',
@@ -157,6 +162,10 @@ var columnMigrations = []string{
 	// has the column.
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_sandboxes_owner_display ON sandboxes(owner, display_name)`,
 	`ALTER TABLE jobs ADD COLUMN request TEXT NOT NULL DEFAULT ''`,
+	// The routing key lived only in the in-memory Job struct. On a SQL backend
+	// it was dropped on write, so the outbox resumed by display name, cancel
+	// never matched a pending job, and the status report updated the wrong row.
+	`ALTER TABLE jobs ADD COLUMN routing_id TEXT NOT NULL DEFAULT ''`,
 }
 
 // migrate applies the dialect's schema then its idempotent column migrations.

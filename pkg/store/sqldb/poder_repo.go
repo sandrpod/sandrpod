@@ -64,9 +64,13 @@ func (r *poderRepo) Register(req *sandpod.RegisterPoderRequest) (*sandpod.PoderI
 
 func (r *poderRepo) Heartbeat(id string, usage *sandpod.HeartbeatRequest) error {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	// A heartbeat is proof the worker is alive, so it also clears OFFLINE: a
+	// node that missed the offline window and then came back otherwise stayed
+	// OFFLINE for good, because every later heartbeat left the state alone.
 	res, err := r.db.Exec(`
 		UPDATE poders SET
 		  usage_containers=?, usage_cpu=?, usage_memory=?,
+		  state='ONLINE',
 		  last_heartbeat=?
 		WHERE id=?`,
 		usage.Containers, usage.CPUUsage, usage.MemoryUsage, now, id,
@@ -115,24 +119,33 @@ func (r *poderRepo) SelectBest(region, providerType string) (*sandpod.PoderInfo,
 // exist"), which reads in the log as "no worker registered" — the sandbox
 // simply never got placed. The PG test suite catches it now (TestPostgres_Repos).
 func (r *poderRepo) SelectBestFor(region, providerType string, require []string, tenant string) (*sandpod.PoderInfo, error) {
-	var id string
-	err := r.db.QueryRow(`
+	var q strings.Builder
+	q.WriteString(`
 		SELECT id FROM poders
 		WHERE state='ONLINE'
 		  AND usage_containers < max_containers
 		  AND (? = '' OR region = ?)
-		  AND (? = '' OR provider_type = ?)
-		  AND (? = '' OR (',' || capabilities || ',') LIKE '%,' || ? || ',%')
+		  AND (? = '' OR provider_type = ?)`)
+	args := []any{region, region, providerType, providerType}
+	// One condition per required capability, not just the first. A sandbox that
+	// asks for egress AND gVisor (or egress AND a GPU) must land on a worker
+	// with both; filtering on require[0] alone placed it on a worker holding one
+	// of the two, which then ran without the wall or without the GPU.
+	for _, capability := range require {
+		q.WriteString(` AND (',' || capabilities || ',') LIKE '%,' || ? || ',%'`)
+		args = append(args, capability)
+	}
+	q.WriteString(`
 		  AND (? = '' OR workspace = '' OR workspace = ?)
 		ORDER BY
 		  (CAST(usage_containers AS REAL) / NULLIF(max_containers, 0)) * 0.6
 		  + usage_cpu    * 0.2
 		  + usage_memory * 0.2 ASC
-		LIMIT 1`,
-		region, region, providerType, providerType,
-		firstCapability(require), firstCapability(require),
-		tenant, tenant,
-	).Scan(&id)
+		LIMIT 1`)
+	args = append(args, tenant, tenant)
+
+	var id string
+	err := r.db.QueryRow(q.String(), args...).Scan(&id)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("no available poder found (region=%q provider=%q)", region, providerType)
 	}
@@ -182,7 +195,11 @@ func (r *poderRepo) SetOffline(id string) {
 }
 
 func (r *poderRepo) SetOnline(id string) error {
-	res, err := r.db.Exec(`UPDATE poders SET state='ONLINE' WHERE id=?`, id)
+	// Refreshing last_heartbeat matters in multi-instance mode: another node's
+	// liveness sweep only sees the column, and leaving it at the pre-offline
+	// value marked the worker OFFLINE again on its next pass.
+	res, err := r.db.Exec(`UPDATE poders SET state='ONLINE', last_heartbeat=? WHERE id=?`,
+		time.Now().UTC().Format(time.RFC3339Nano), id)
 	if err != nil {
 		return fmt.Errorf("set poder online: %w", err)
 	}
@@ -217,7 +234,10 @@ func (r *poderRepo) getByID(id string) (*sandpod.PoderInfo, bool, error) {
 }
 
 func (r *poderRepo) getByIDTx(tx *Tx, id string) (*sandpod.PoderInfo, bool, error) {
-	row := tx.QueryRow(`SELECT `+poderColumns+` FROM poders WHERE id=?`, id)
+	// RowLock (FOR UPDATE on PostgreSQL): the caller modifies the row and writes
+	// it back, so a concurrent transaction must wait rather than decide from the
+	// same snapshot and overwrite the other's change.
+	row := tx.QueryRow(`SELECT `+poderColumns+` FROM poders WHERE id=?`+r.db.d.RowLock(), id)
 	return scanPoder(row)
 }
 
@@ -288,14 +308,4 @@ func splitCapabilities(raw string) []string {
 		}
 	}
 	return out
-}
-
-// firstCapability is the capability to filter on. One is enough for the
-// query — the scheduler passes a single requirement today — and the exact
-// check happens again on the selected row's parsed list.
-func firstCapability(require []string) string {
-	if len(require) == 0 {
-		return ""
-	}
-	return require[0]
 }

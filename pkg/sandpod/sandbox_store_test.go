@@ -370,3 +370,22 @@ func TestApplyResourceDefaults(t *testing.T) {
 		t.Fatalf("explicit values were overwritten: %+v", req)
 	}
 }
+
+// A direct agent reconnecting claims its legacy ownerless record by setting
+// Owner. The display index is keyed by (owner, name), so the entry has to move
+// with it or GetByName(owner, name) keeps missing the sandbox.
+func TestSandboxStore_OwnerBackfillMovesTheDisplayIndex(t *testing.T) {
+	s := NewSandboxStore()
+	if err := s.Add(&SandboxInfo{Name: "sb-1", DisplayName: "macbook", Owner: ""}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update("sb-1", func(sb *SandboxInfo) { sb.Owner = "workspace:alice" }); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := s.GetByName("workspace:alice", "macbook"); !ok || got.Name != "sb-1" {
+		t.Fatalf("the backfilled owner cannot resolve its own sandbox: %+v, %v", got, ok)
+	}
+	if _, ok := s.GetByName("", "macbook"); ok {
+		t.Fatal("the sandbox is still indexed under the empty owner")
+	}
+}

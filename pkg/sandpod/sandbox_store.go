@@ -324,14 +324,18 @@ func (s *SandboxStore) Update(name string, updateFn func(*SandboxInfo)) error {
 	if next.Name != name {
 		return fmt.Errorf("sandbox routing key is immutable (%q -> %q)", name, next.Name)
 	}
-	if next.DisplayName != sb.DisplayName {
-		if s.byDisplay[next.Owner] != nil {
-			if _, taken := s.byDisplay[next.Owner][next.DisplayName]; taken {
+	// The display index is keyed by (owner, display name), so a change to
+	// *either* moves the entry. Watching only the name left an owner backfill —
+	// a direct agent's reconnect claiming a legacy ownerless record — resolving
+	// under the old (empty) owner, where GetByName(owner, name) never looked.
+	if next.Owner != sb.Owner || next.DisplayName != sb.DisplayName {
+		if m := s.byDisplay[next.Owner]; m != nil {
+			if other, taken := m[next.DisplayName]; taken && other != next.Name {
 				return fmt.Errorf("sandbox name %q is already taken in this workspace", next.DisplayName)
 			}
 		}
-		if s.byDisplay[sb.Owner] != nil {
-			delete(s.byDisplay[sb.Owner], sb.DisplayName)
+		if m := s.byDisplay[sb.Owner]; m != nil && m[sb.DisplayName] == sb.Name {
+			delete(m, sb.DisplayName)
 		}
 		if s.byDisplay[next.Owner] == nil {
 			s.byDisplay[next.Owner] = make(map[string]string)

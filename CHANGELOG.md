@@ -10,6 +10,71 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Security
 
+- **SQL placement checked only the first required capability, and an unlimited
+  tenant page returned every tenant.** From a review of `pkg/sandpod`,
+  `pkg/store`, `pkg/tunnel`:
+
+  - `poderRepo.SelectBestFor` filtered on `require[0]` alone, and the scheduler
+    legitimately asks for several at once (`egress` + `gvisor`, `egress` +
+    `gpu`). On SQLite/PostgreSQL a gVisor sandbox with an egress policy was
+    placed on an ordinary runc worker — reported as isolated, running without
+    the boundary — and a GPU sandbox on a worker with no GPU. Every required
+    capability is a condition in the query now.
+  - `sandboxRepo.ListByOwnerPage` fell through to `List()` when `limit <= 0`,
+    i.e. an unpaged tenant request returned the whole fleet. It filters by
+    owner at every limit, and applies the offset in Go when there is none.
+
+### Fixed
+
+- **SQL persistence, placement liveness and the outbox.** From the same review:
+
+  - `jobs` had no `routing_id` column: the routing key was dropped on write, so
+    on a SQL backend the resumer addressed sandboxes by display name, deleting a
+    sandbox could not cancel its pending create, and the status report updated
+    the wrong row. The column and its migration are there, and
+    `AddJob`/`upsertTx`/both scanners carry it.
+  - `scanJobs` (the `ListJobs` path the resumer reads) dropped `UpdatedAtRaw`,
+    so the outbox claim never used the stored timestamp spelling it was added
+    for. `sandboxRepo.upsertTx` dropped `desktop` on conflict — a sandbox
+    recognised as a desktop lost the flag on its next update — and the initial
+    `sandboxes` schema now carries `desktop`/`gpu` so a fresh database does not
+    depend on the column migrations.
+  - PostgreSQL `Update`/`UpdateJob`/`UpdateUsage` read, mutated and wrote back
+    without `FOR UPDATE`, so concurrent updates lost one another. The three
+    transactional reads take the row lock now.
+  - `poderRepo.Heartbeat` did not clear OFFLINE and `SetOnline` did not refresh
+    `last_heartbeat`: an SQL-backed fleet could keep a live worker offline
+    forever, and a peer node's liveness sweep marked a just-onlined worker down
+    again on its next pass. Both mirror the in-memory store.
+  - The scheduler's provisioning reservation was keyed by provider+region only,
+    so one tenant waited eight minutes for a worker it could not use; the
+    post-wait `reserve` result was ignored, letting two waiters both "own" the
+    claim and release each other's. The key includes the workspace and the
+    acquire is a loop. A VM that came back without a public IP is now
+    terminated instead of left billing, the VM-ready and registration waits
+    honour cancellation, and the "worker is full / lacks the capability" counts
+    are tenant-scoped.
+  - The in-memory job store replaced the map entry on update but not the queue
+    entry, so `PollJobs` re-delivered completed jobs and `PruneJobs` never
+    removed them; its claim was a `GetJob`-then-`UpdateJob` race that also
+    overwrote the caller's timestamp. Updates now replace both, the claim is one
+    locked compare-and-swap, and job ids come from crypto/rand instead of a
+    nanosecond clock.
+  - `PoderStore.Get`/`SelectBestFor`/`Register` handed out the live record that
+    `Heartbeat`/`SetOffline` mutate; they return copies (with a locked `Update`
+    for the rare caller that must change one). `SandboxStore.Update` moved the
+    display index only when the display name changed, so an owner backfill (a
+    direct agent claiming its legacy ownerless record) left it resolvable only
+    under the empty owner.
+  - A yamux stream opened for a request whose context was cancelled was never
+    closed and stayed open at both ends for the life of the tunnel; the
+    streaming client's dial also ignored its context, and `StreamClient` lazily
+    wrote a field `Close` read without synchronisation. The stream opener is one
+    context-aware method that drains and closes the late stream, the streaming
+    client is built with the tunnel, and its dial is cancellable.
+
+### Security
+
 - **Control plane: snapshots were fleet-readable, and credentials reached the
   sandbox.** From a review of `pkg/server`:
 

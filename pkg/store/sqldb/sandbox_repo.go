@@ -138,7 +138,10 @@ func (r *sandboxRepo) getByName(name string) (*sandpod.SandboxInfo, bool, error)
 }
 
 func (r *sandboxRepo) getByNameTx(tx *Tx, name string) (*sandpod.SandboxInfo, bool, error) {
-	row := tx.QueryRow(`SELECT `+sandboxColumns+` FROM sandboxes WHERE name=?`, name)
+	// RowLock (FOR UPDATE on PostgreSQL): Update reads, calls back into the
+	// caller's mutation and writes the row back. Concurrent updates — a status
+	// change racing a LastActivity touch — otherwise overwrite each other.
+	row := tx.QueryRow(`SELECT `+sandboxColumns+` FROM sandboxes WHERE name=?`+r.db.d.RowLock(), name)
 	return scanSandbox(row)
 }
 
@@ -159,7 +162,7 @@ func (r *sandboxRepo) upsertTx(tx *Tx, sb *sandpod.SandboxInfo) error {
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(name) DO UPDATE SET
 		  display_name=excluded.display_name, id=excluded.id, region=excluded.region, provider_type=excluded.provider_type,
-		  instance_type=excluded.instance_type, image_id=excluded.image_id,
+		  instance_type=excluded.instance_type, image_id=excluded.image_id, desktop=excluded.desktop,
 		  state=excluded.state, ip=excluded.ip, poder_id=excluded.poder_id,
 		  poder_url=excluded.poder_url, container_id=excluded.container_id,
 		  proxy_url=excluded.proxy_url, api_url=excluded.api_url,
@@ -308,7 +311,24 @@ func (r *sandboxRepo) ListPage(limit, offset int) []*sandpod.SandboxInfo {
 // are admin-only (canAccessSandbox), so they must not appear in a tenant list.
 func (r *sandboxRepo) ListByOwnerPage(owner string, limit, offset int) []*sandpod.SandboxInfo {
 	if limit <= 0 {
-		return r.List()
+		// "No limit" must still mean "this owner's rows". Falling through to
+		// List() made an unpaged tenant request return every tenant's sandboxes;
+		// the HTTP caller happens to guard limit>0 today, but the repository's
+		// contract is what prevents the next caller from leaking them.
+		rows, err := r.db.Query(`SELECT `+sandboxColumns+` FROM sandboxes WHERE owner=? ORDER BY created_at DESC`, owner)
+		if err != nil {
+			log.Printf("store/sqldb: list sandboxes by owner: %v", err)
+			return nil
+		}
+		defer rows.Close()
+		list := scanSandboxes(rows)
+		if offset > 0 {
+			if offset >= len(list) {
+				return []*sandpod.SandboxInfo{}
+			}
+			list = list[offset:]
+		}
+		return list
 	}
 	rows, err := r.db.Query(`SELECT `+sandboxColumns+` FROM sandboxes WHERE owner=? ORDER BY created_at DESC LIMIT ? OFFSET ?`, owner, limit, offset)
 	if err != nil {

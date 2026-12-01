@@ -154,7 +154,7 @@ func (s *PoderStore) Register(req *RegisterPoderRequest) (*PoderInfo, error) {
 		}
 		existing.LastHeartbeat = time.Now()
 		existing.State = PoderStateOnline
-		return existing, nil
+		return existing.clone(), nil
 	}
 
 	poder := &PoderInfo{
@@ -181,7 +181,7 @@ func (s *PoderStore) Register(req *RegisterPoderRequest) (*PoderInfo, error) {
 	}
 
 	s.poders[req.ID] = poder
-	return poder, nil
+	return poder.clone(), nil
 }
 
 // Heartbeat updates usage stats and refreshes the last-heartbeat timestamp for a Poder node.
@@ -205,13 +205,30 @@ func (s *PoderStore) Heartbeat(id string, usage *HeartbeatRequest) error {
 	return nil
 }
 
+// Update mutates a record under the store's lock. Callers never hold the live
+// object (Get/List return copies), so this is how a field outside the
+// dedicated setters is changed.
+func (s *PoderStore) Update(id string, fn func(*PoderInfo)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	poder, ok := s.poders[id]
+	if !ok {
+		return fmt.Errorf("poder %s not found", id)
+	}
+	fn(poder)
+	return nil
+}
+
 // Get returns the PoderInfo for the given ID.
 func (s *PoderStore) Get(id string) (*PoderInfo, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	poder, ok := s.poders[id]
-	return poder, ok
+	if !ok {
+		return nil, false
+	}
+	return poder.clone(), true
 }
 
 // List returns all registered Poder nodes.
@@ -223,9 +240,7 @@ func (s *PoderStore) List() []*PoderInfo {
 	for _, poder := range s.poders {
 		// Copies, for the same reason as Get: a reader iterating this slice must
 		// not see a concurrent SetOffline/UpdateHeartbeat write.
-		cp := *poder
-		cp.Capabilities = append([]string(nil), poder.Capabilities...)
-		result = append(result, &cp)
+		result = append(result, poder.clone())
 	}
 	return result
 }
@@ -306,7 +321,7 @@ func (s *PoderStore) SelectBestFor(region, providerType string, require []string
 		return nil, fmt.Errorf("no available poder found")
 	}
 
-	return best, nil
+	return best.clone(), nil
 }
 
 // UpdateUsage atomically updates the usage stats for a Poder node via a callback.
@@ -362,4 +377,17 @@ func (s *PoderStore) Delete(id string) error {
 	}
 	delete(s.poders, id)
 	return nil
+}
+
+// clone returns a copy a caller may keep. The store mutates its records in
+// place (Heartbeat, SetOffline, UpdateUsage), so handing out the live pointer
+// let a reader race with those writes; Capabilities is a slice, so the struct
+// copy alone would still share its backing array.
+func (p *PoderInfo) clone() *PoderInfo {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Capabilities = append([]string(nil), p.Capabilities...)
+	return &cp
 }

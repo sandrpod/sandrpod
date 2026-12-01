@@ -58,10 +58,16 @@ func (b *provisionBook) release(key string) {
 	delete(b.seen, key)
 }
 
-// provisioningKey is what "same machine" means: the provider and the region. A
-// container-based worker (local) never provisions and never reaches this.
-func provisioningKey(providerType, region string) string {
-	return providerType + "|" + region
+// provisioningKey is what "same machine" means: the workspace, the provider and
+// the region. A container-based worker (local) never provisions and never
+// reaches this.
+//
+// The workspace is part of it because placement is tenant-scoped: the worker a
+// reservation is bringing up can only serve the tenant that paid for it, so a
+// create in another workspace waiting on this key would wait eight minutes for a
+// machine it is not allowed to use.
+func provisioningKey(providerType, region, workspace string) string {
+	return workspace + "|" + providerType + "|" + region
 }
 
 // provisioningInFlight reports whether someone is bringing a worker up, without

@@ -450,3 +450,22 @@ func TestPoderInfo_HasCapability(t *testing.T) {
 		t.Error("no requirement is always satisfiable")
 	}
 }
+
+// Get hands out a copy: the store mutates its records in place, and a caller
+// holding the live pointer raced with Heartbeat/SetOffline.
+func TestPoderStore_GetReturnsACopy(t *testing.T) {
+	s := NewPoderStore()
+	if _, err := s.Register(&RegisterPoderRequest{ID: "p1", Capabilities: []string{"egress"}}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s.Get("p1")
+	if !ok {
+		t.Fatal("Get: not found")
+	}
+	got.State = PoderStateOffline
+	got.Capabilities[0] = "mutated"
+	again, _ := s.Get("p1")
+	if again.State == PoderStateOffline || again.Capabilities[0] != "egress" {
+		t.Fatalf("the store was mutated through the returned pointer: %+v", again)
+	}
+}

@@ -93,11 +93,9 @@ type PoderTunnel struct {
 	Client    *http.Client      // routes HTTP through yamux streams
 	WSDialer  *websocket.Dialer // routes WebSocket through yamux streams (PTY)
 
-	// Built on first use rather than in the constructor: most tunnels never
-	// carry a streaming request, and this keeps one client per tunnel instead
-	// of one per request. See StreamClient.
-	streamOnce sync.Once
-	streamCli  *http.Client
+	// streamCli is built with the tunnel and never reassigned, so Close can
+	// read it without racing a lazy initialisation.
+	streamCli *http.Client
 }
 
 // NewPoderTunnel creates a tunnel from an already-upgraded WebSocket connection.
@@ -123,31 +121,12 @@ func NewPoderTunnelFromConn(id string, conn io.ReadWriteCloser) (*PoderTunnel, e
 		return nil, fmt.Errorf("yamux client: %w", err)
 	}
 
-	// openStream opens a yamux stream, aborting early if ctx is cancelled.
-	// session.Open() itself does not accept a context, so we run it in a
-	// goroutine and race it against ctx.Done().
-	openStream := func(ctx context.Context) (net.Conn, error) {
-		type result struct {
-			conn net.Conn
-			err  error
-		}
-		ch := make(chan result, 1)
-		go func() {
-			conn, err := session.Open()
-			ch <- result{conn, err}
-		}()
-		select {
-		case r := <-ch:
-			return r.conn, r.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
+	t := &PoderTunnel{ID: id, session: session, transport: conn}
 
 	client := &http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return openStream(ctx)
+				return t.openStream(ctx)
 			},
 			MaxIdleConnsPerHost: 32,
 		},
@@ -160,19 +139,61 @@ func NewPoderTunnelFromConn(id string, conn io.ReadWriteCloser) (*PoderTunnel, e
 	}
 
 	wsDialer := &websocket.Dialer{
-		NetDial: func(_, _ string) (net.Conn, error) {
-			return openStream(context.Background())
+		// Context-aware so the handshake timeout can actually cancel the dial.
+		NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return t.openStream(ctx)
 		},
 		HandshakeTimeout: 10 * time.Second,
 	}
 
-	return &PoderTunnel{
-		ID:        id,
-		session:   session,
-		transport: conn,
-		Client:    client,
-		WSDialer:  wsDialer,
-	}, nil
+	t.Client = client
+	t.WSDialer = wsDialer
+	t.streamCli = &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return t.openStream(ctx)
+			},
+			MaxIdleConnsPerHost: 4,
+			// Bound the pool and expire idle streams, so a poder that goes away
+			// does not leave this side holding dead ones.
+			IdleConnTimeout: 90 * time.Second,
+		},
+		Timeout: 0, // streaming: no overall deadline
+	}
+	return t, nil
+}
+
+// openStream opens one yamux stream, aborting early if ctx is cancelled.
+// session.Open() does not take a context, so it runs in a goroutine raced
+// against ctx.Done. When the context wins the race first, the stream the
+// goroutine is about to produce is drained and closed — a buffered channel with
+// no reader left a yamux stream open at both ends for the life of the tunnel,
+// one per cancelled request.
+func (t *PoderTunnel) openStream(ctx context.Context) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		conn, err := t.session.Open()
+		ch <- result{conn, err}
+	}()
+	if ctx == nil {
+		r := <-ch
+		return r.conn, r.err
+	}
+	select {
+	case r := <-ch:
+		return r.conn, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-ch; r.conn != nil {
+				_ = r.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
 }
 
 // Closed reports whether the yamux session has been closed.
@@ -293,20 +314,9 @@ func (s *TunnelStore) Remove(id string) {
 // stream at both ends for the life of the tunnel. Invisible to lsof, unlike the
 // same mistake in the tray.
 func (t *PoderTunnel) StreamClient() *http.Client {
-	t.streamOnce.Do(func() {
-		t.streamCli = &http.Client{
-			Transport: &http.Transport{
-				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
-					return t.session.Open()
-				},
-				// Bound the pool and expire idle streams, so a poder that goes
-				// away does not leave this side holding dead ones.
-				MaxIdleConnsPerHost: 4,
-				IdleConnTimeout:     90 * time.Second,
-			},
-			Timeout: 0, // streaming: no overall deadline
-		}
-	})
+	// Built in the constructor and never reassigned, so this is safe to read
+	// concurrently with Close (a lazy sync.Once write raced with Close's
+	// CloseIdleConnections read).
 	return t.streamCli
 }
 
@@ -322,19 +332,5 @@ func (t *PoderTunnel) OpenRaw(ctx context.Context) (net.Conn, error) {
 	if t == nil || t.session == nil {
 		return nil, fmt.Errorf("tunnel closed")
 	}
-	type result struct {
-		c   net.Conn
-		err error
-	}
-	ch := make(chan result, 1)
-	go func() {
-		c, err := t.session.Open()
-		ch <- result{c, err}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-ch:
-		return r.c, r.err
-	}
+	return t.openStream(ctx)
 }

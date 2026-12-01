@@ -26,12 +26,12 @@ func (r *jobRepo) AddJob(job *sandpod.Job) error {
 	}
 	_, err := r.db.Exec(`
 		INSERT INTO jobs
-		  (id, type, status, sandbox_name, sandbox_id, region, provider_type,
+		  (id, type, status, sandbox_name, routing_id, sandbox_id, region, provider_type,
 		   poder_id, poder_url, vm_id, instance_type, image_id, command, language,
 		   result, error_message, request, trace_context, owner, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		job.ID, string(job.Type), string(job.Status),
-		job.SandboxName, job.SandboxID, job.Region, job.ProviderType,
+		job.SandboxName, job.RoutingID, job.SandboxID, job.Region, job.ProviderType,
 		job.PoderID, job.PoderURL, job.VmID, job.InstanceType, job.ImageID,
 		job.Command, job.Language,
 		resultJSON, job.ErrorMessage, string(job.Request), string(traceJSON), job.Owner,
@@ -174,7 +174,7 @@ func (r *jobRepo) ListJobs() []*sandpod.Job {
 // "…40.813130Z" to "…40.81313Z"; the optimistic claim compares the stored text, so
 // a normalised copy is a value the row does not have. Postgres keeps TEXT as is and
 // is unaffected by the concatenation.
-const jobColumns = `id, type, status, sandbox_name, sandbox_id, region, provider_type,
+const jobColumns = `id, type, status, sandbox_name, routing_id, sandbox_id, region, provider_type,
     poder_id, poder_url, vm_id, instance_type, image_id, command, language,
     result, error_message, request, trace_context, owner, created_at, updated_at||''`
 
@@ -184,7 +184,10 @@ func (r *jobRepo) getByID(id string) (*sandpod.Job, bool, error) {
 }
 
 func (r *jobRepo) getByIDTx(tx *Tx, id string) (*sandpod.Job, bool, error) {
-	row := tx.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id=?`, id)
+	// RowLock (FOR UPDATE on PostgreSQL): UpdateJob reads, mutates and writes
+	// the row back; without the lock two concurrent updates (a worker status
+	// report and the resumer's claim, say) lose one of the two writes.
+	row := tx.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id=?`+r.db.d.RowLock(), id)
 	return scanJob(row)
 }
 
@@ -198,13 +201,14 @@ func (r *jobRepo) upsertTx(tx *Tx, j *sandpod.Job) error {
 	}
 	_, err := tx.Exec(`
 		INSERT INTO jobs
-		  (id, type, status, sandbox_name, sandbox_id, region, provider_type,
+		  (id, type, status, sandbox_name, routing_id, sandbox_id, region, provider_type,
 		   poder_id, poder_url, vm_id, instance_type, image_id, command, language,
 		   result, error_message, request, trace_context, owner, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET
 		  type=excluded.type, status=excluded.status,
-		  sandbox_name=excluded.sandbox_name, sandbox_id=excluded.sandbox_id,
+		  sandbox_name=excluded.sandbox_name, routing_id=excluded.routing_id,
+		  sandbox_id=excluded.sandbox_id,
 		  region=excluded.region, provider_type=excluded.provider_type,
 		  poder_id=excluded.poder_id, poder_url=excluded.poder_url,
 		  vm_id=excluded.vm_id, instance_type=excluded.instance_type,
@@ -214,7 +218,7 @@ func (r *jobRepo) upsertTx(tx *Tx, j *sandpod.Job) error {
 		  trace_context=excluded.trace_context,
 		  owner=excluded.owner, updated_at=excluded.updated_at`,
 		j.ID, string(j.Type), string(j.Status),
-		j.SandboxName, j.SandboxID, j.Region, j.ProviderType,
+		j.SandboxName, j.RoutingID, j.SandboxID, j.Region, j.ProviderType,
 		j.PoderID, j.PoderURL, j.VmID, j.InstanceType, j.ImageID,
 		j.Command, j.Language,
 		resultJSON, j.ErrorMessage, string(j.Request), string(traceJSON), j.Owner,
@@ -237,7 +241,7 @@ func scanJob(row *sql.Row) (*sandpod.Job, bool, error) {
 	)
 	err := row.Scan(
 		&j.ID, &jobType, &status,
-		&j.SandboxName, &j.SandboxID, &j.Region, &j.ProviderType,
+		&j.SandboxName, &j.RoutingID, &j.SandboxID, &j.Region, &j.ProviderType,
 		&j.PoderID, &j.PoderURL, &j.VmID, &j.InstanceType, &j.ImageID,
 		&j.Command, &j.Language,
 		&resultJSON, &j.ErrorMessage, &requestStr, &traceJSON,
@@ -282,7 +286,7 @@ func scanJobs(rows *sql.Rows) []*sandpod.Job {
 		)
 		if err := rows.Scan(
 			&j.ID, &jobType, &status,
-			&j.SandboxName, &j.SandboxID, &j.Region, &j.ProviderType,
+			&j.SandboxName, &j.RoutingID, &j.SandboxID, &j.Region, &j.ProviderType,
 			&j.PoderID, &j.PoderURL, &j.VmID, &j.InstanceType, &j.ImageID,
 			&j.Command, &j.Language,
 			&resultJSON, &j.ErrorMessage, &requestStr, &traceJSON,
@@ -302,6 +306,9 @@ func scanJobs(rows *sql.Rows) []*sandpod.Job {
 		json.Unmarshal([]byte(traceJSON), &j.TraceContext)
 		j.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 		j.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+		// Same reason as scanJob: the resumer reads its rows through ListJobs,
+		// and a claim compares this text with the stored one.
+		j.UpdatedAtRaw = updatedStr
 		out = append(out, &j)
 	}
 	return out

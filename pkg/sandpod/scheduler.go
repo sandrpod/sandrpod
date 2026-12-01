@@ -148,14 +148,14 @@ func (s *Scheduler) ScheduleSandboxCreation(ctx context.Context, req *CreateSand
 			// Every online worker of this type predates the capability. Say so
 			// plainly: "no available poder" would send someone to
 			// `docker compose ps`, where the worker is online and fine.
-			if n := s.onlineWithoutCapability(providerType, req.Region, require); n > 0 {
+			if n := s.onlineWithoutCapability(providerType, req.Region, require, req.Workspace); n > 0 {
 				return nil, fmt.Errorf("%w: this sandbox needs %s, but %d online %s "+
 					"worker(s) do not advertise %q (upgrade the poder to a build that has it, "+
 					"or drop the requirement)", ErrPoderCapability, capabilityDescription(require), n,
 					providerType, require[0])
 			}
 		}
-		if n := s.atCapacity(providerType, req.Region); n > 0 {
+		if n := s.atCapacity(providerType, req.Region, req.Workspace); n > 0 {
 			return nil, fmt.Errorf(
 				"no available %s poder found — %d worker(s) online but at their container "+
 					"limit; stop idle sandboxes, raise the worker's limit, or add a worker",
@@ -170,7 +170,7 @@ func (s *Scheduler) ScheduleSandboxCreation(ctx context.Context, req *CreateSand
 		//
 		// Poll rather than fail. This costs nothing when a poder is already
 		// present — the first check happens before the first sleep.
-		if p := s.waitForPoderRegistration(providerType, req.Region, LocalPoderGracePeriod, localPoderPollInterval, require, req.Workspace); p != nil {
+		if p := s.waitForPoderRegistration(ctx, providerType, req.Region, LocalPoderGracePeriod, localPoderPollInterval, require, req.Workspace); p != nil {
 			log.Printf("[Scheduler] Poder %s registered during the grace period, scheduling on it", p.ID)
 			return s.createJobForPoder(req, p)
 		}
@@ -184,19 +184,24 @@ func (s *Scheduler) ScheduleSandboxCreation(ctx context.Context, req *CreateSand
 	// region. Wait for it rather than provisioning a second machine: a VM takes
 	// minutes to register, so two creates seconds apart otherwise both see an empty
 	// fleet and both provision — measured on a real deployment.
-	key := provisioningKey(providerType, req.Region)
-	if !provisioning.reserve(key) {
+	key := provisioningKey(providerType, req.Region, req.Workspace)
+	for !provisioning.reserve(key) {
 		log.Printf("[Scheduler] Another create is provisioning a %s worker in %s; waiting for it instead of starting a second VM",
 			providerType, orDefault(req.Region, "the default region"))
-		if p := s.waitForPoderRegistration(providerType, req.Region, provisioningTTL, 5*time.Second, require, req.Workspace); p != nil {
+		if p := s.waitForPoderRegistration(ctx, providerType, req.Region, provisioningTTL, 5*time.Second, require, req.Workspace); p != nil {
 			log.Printf("[Scheduler] Poder %s came up while waiting, scheduling on it", p.ID)
 			return s.createJobForPoder(req, p)
 		}
-		// The attempt we waited for did not produce a worker. Take the claim
-		// ourselves; if a third create arrives it will wait for us.
+		// The attempt we waited for did not produce a worker. Loop: reserve now
+		// grants the claim — unless another waiter won that race first, in which
+		// case waiting for it is exactly the policy. The old code ignored
+		// reserve's answer, so two waiters could both believe they owned the
+		// claim and one's deferred release dropped the other's.
 		log.Printf("[Scheduler] No worker appeared within %s; provisioning one for %s in %s",
 			provisioningTTL, providerType, orDefault(req.Region, "the default region"))
-		provisioning.reserve(key)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	// The reservation is ours now: release it however this attempt ends, so a
 	// failed provision does not make the next create wait for nothing.
@@ -231,7 +236,7 @@ func (s *Scheduler) ScheduleSandboxCreation(ctx context.Context, req *CreateSand
 
 	// 6. Wait for Poder to register and come online
 	log.Printf("[Scheduler] Waiting for poder registration for VM %s", vm.ID)
-	poder = s.waitForPoderRegistration(providerType, req.Region, 5*time.Minute, 5*time.Second, require, req.Workspace)
+	poder = s.waitForPoderRegistration(ctx, providerType, req.Region, 5*time.Minute, 5*time.Second, require, req.Workspace)
 	if poder == nil {
 		// Ask the machine before it is taken away. A pode that started and never
 		// dialled is either a wrong token, an unreachable control plane, or a
@@ -323,7 +328,11 @@ func (s *Scheduler) createVMWithProvider(ctx context.Context, providerType strin
 	// in the Poder bootstrap. (Providers return their last-seen state when the
 	// IP-assignment poll times out, which can legitimately lack an IP.)
 	if createReq.NetworkConfig != nil && createReq.NetworkConfig.PublicIP && vm.PublicIP == "" {
-		return nil, fmt.Errorf("provider %s created VM %s but reported no public IP before timeout — the VM may still be running and need manual cleanup", providerType, vm.ID)
+		// The machine exists and is billing. It is not reachable, so nothing
+		// below can use it: give it back before returning. Leaving it to the
+		// cloud console is how an hourly VM with no worker became permanent.
+		return nil, fmt.Errorf("provider %s created VM %s but reported no public IP before timeout — %s",
+			providerType, vm.ID, s.terminateOrphanVM(providerType, vm.ID))
 	}
 
 	log.Printf("[Scheduler] VM %s created with IP %s", vm.ID, vm.PublicIP)
@@ -341,10 +350,21 @@ func (s *Scheduler) waitForVMReady(ctx context.Context, providerType, vmID strin
 	deadline := time.Now().Add(timeout)
 
 	for time.Now().Before(deadline) {
+		// The caller's deadline is the real one: a cancelled create (client
+		// gone, shutdown) used to keep polling — and sleeping — for the rest of
+		// the five-minute window.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		status, err := p.GetHealthStatus(ctx, vmID)
 		if err != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			log.Printf("[Scheduler] Error getting health status: %v", err)
-			time.Sleep(10 * time.Second)
+			if !sleepCtx(ctx, 10*time.Second) {
+				return ctx.Err()
+			}
 			continue
 		}
 
@@ -353,10 +373,28 @@ func (s *Scheduler) waitForVMReady(ctx context.Context, providerType, vmID strin
 		}
 
 		log.Printf("[Scheduler] VM %s not ready yet, waiting...", vmID)
-		time.Sleep(10 * time.Second)
+		if !sleepCtx(ctx, 10*time.Second) {
+			return ctx.Err()
+		}
 	}
 
 	return fmt.Errorf("timeout waiting for VM %s", vmID)
+}
+
+// sleepCtx sleeps for d, returning false if ctx is cancelled first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if ctx == nil {
+		time.Sleep(d)
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // setupPoderOnVM installs Docker and starts the Poder container on a VM.
@@ -506,7 +544,7 @@ docker --version ||
 // their container limit. SelectBest rejects a matching online poder for exactly
 // one reason — that limit — so a non-zero count here is the whole explanation
 // for why it found nothing.
-func (s *Scheduler) atCapacity(providerType, region string) int {
+func (s *Scheduler) atCapacity(providerType, region, tenant string) int {
 	n := 0
 	for _, p := range s.poderStore.List() {
 		if p.State != PoderStateOnline {
@@ -518,6 +556,12 @@ func (s *Scheduler) atCapacity(providerType, region string) int {
 		if providerType != "" && p.ProviderType != providerType {
 			continue
 		}
+		// Same eligibility as placement: another tenant's full worker is not
+		// this caller's reason to give up, and counting it told the tenant its
+		// fleet was full with someone else's machines.
+		if tenant != "" && p.Workspace != "" && p.Workspace != tenant {
+			continue
+		}
 		if p.Usage.Containers >= p.Resources.MaxContainers {
 			n++
 		}
@@ -527,12 +571,21 @@ func (s *Scheduler) atCapacity(providerType, region string) int {
 
 // waitForPoderRegistration polls poderStore until a Poder of the matching type comes online
 // or the timeout expires.
-func (s *Scheduler) waitForPoderRegistration(providerType, region string, timeout, interval time.Duration,
+func (s *Scheduler) waitForPoderRegistration(ctx context.Context, providerType, region string, timeout, interval time.Duration,
 	require []string, tenant string) *PoderInfo {
 	deadline := time.Now().Add(timeout)
 
 	var reported bool
 	for time.Now().Before(deadline) {
+		// A cancelled request (client gone, shutdown) must not keep a goroutine
+		// waiting out an eight-minute window for a worker nobody wants now.
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			default:
+			}
+		}
 		// Same filters as the first attempt: waiting for capacity must not be a
 		// way around placement rules. (It was: the fallback used SelectBest,
 		// which knows nothing about tenants or capabilities, so a workspace's
@@ -553,7 +606,15 @@ func (s *Scheduler) waitForPoderRegistration(providerType, region string, timeou
 		}
 
 		log.Printf("[Scheduler] Waiting for poder registration (provider=%s, region=%s)...", providerType, region)
-		time.Sleep(interval)
+		if ctx != nil {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(interval):
+			}
+		} else {
+			time.Sleep(interval)
+		}
 	}
 
 	return nil
@@ -772,7 +833,7 @@ func capabilityRequirement(req *CreateSandboxRequest) []string {
 // onlineWithoutCapability counts workers that are online and match the region
 // and provider but lack every capability in require — the case where waiting
 // cannot help.
-func (s *Scheduler) onlineWithoutCapability(providerType, region string, require []string) int {
+func (s *Scheduler) onlineWithoutCapability(providerType, region string, require []string, tenant string) int {
 	n := 0
 	for _, p := range s.poderStore.List() {
 		if p.State != PoderStateOnline {
@@ -782,6 +843,12 @@ func (s *Scheduler) onlineWithoutCapability(providerType, region string, require
 			continue
 		}
 		if providerType != "" && p.ProviderType != providerType {
+			continue
+		}
+		// Another tenant's worker cannot be this sandbox's home, so its
+		// capabilities are not a reason to refuse this create outright; the
+		// caller should wait for its own worker instead.
+		if tenant != "" && p.Workspace != "" && p.Workspace != tenant {
 			continue
 		}
 		ok := true

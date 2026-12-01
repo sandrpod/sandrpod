@@ -2,6 +2,7 @@ package sqldb_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -795,5 +796,191 @@ func TestTokenRepo_DeleteByPrefixIfNotLast(t *testing.T) {
 	}
 	if list, _ := repo.List(); len(list) != 1 || list[0].Hash != "h-b" {
 		t.Fatalf("the last token must survive: %+v", list)
+	}
+}
+
+// A sandbox that needs two capabilities must land on a worker that has both.
+// The SQL filter used to take require[0] only, so "egress + gVisor" and
+// "egress + gpu" were placed on workers that advertised just egress.
+func TestPoderRepo_SelectBestForRequiresEveryCapability(t *testing.T) {
+	db, err := sqldb.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	repo := sqldb.NewPoderRepo(db)
+
+	egressOnly := newPoderReq("egress-only", "us", "local")
+	egressOnly.Capabilities = []string{"egress"}
+	if _, err := repo.Register(egressOnly); err != nil {
+		t.Fatalf("Register egress-only: %v", err)
+	}
+	both := newPoderReq("egress-gvisor", "us", "local")
+	both.Capabilities = []string{"egress", "gvisor"}
+	if _, err := repo.Register(both); err != nil {
+		t.Fatalf("Register egress+gvisor: %v", err)
+	}
+	// Make the one-capability worker the *lighter* node, so a filter that only
+	// checked egress would pick it.
+	_ = repo.Heartbeat("egress-gvisor", &sandpod.HeartbeatRequest{Containers: 8, CPUUsage: 0.9, MemoryUsage: 0.9})
+
+	best, err := repo.SelectBestFor("us", "local", []string{"egress", "gvisor"}, "")
+	if err != nil {
+		t.Fatalf("SelectBestFor(egress, gvisor): %v", err)
+	}
+	if best.ID != "egress-gvisor" {
+		t.Fatalf("placed on %q, which does not have both capabilities", best.ID)
+	}
+
+	// A single requirement still matches the lighter worker.
+	best, err = repo.SelectBestFor("us", "local", []string{"egress"}, "")
+	if err != nil {
+		t.Fatalf("SelectBestFor(egress): %v", err)
+	}
+	if best.ID != "egress-only" {
+		t.Fatalf("single requirement picked %q, want the lighter egress-only node", best.ID)
+	}
+
+	// No worker has gpu: the answer is "none", not a CPU worker.
+	if _, err := repo.SelectBestFor("us", "local", []string{"egress", "gpu"}, ""); err == nil {
+		t.Fatal("a request nobody can serve was placed anyway")
+	}
+}
+
+// The job's routing key is what resume/cancel/status work by; it must survive
+// the SQL round trip, and ListJobs must keep the stored timestamp spelling the
+// outbox claim compares against.
+func TestJobRepo_RoutingIDAndRawTimestampRoundTrip(t *testing.T) {
+	db, err := sqldb.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	repo := sqldb.NewJobRepo(db)
+
+	job := newJob("j-routing")
+	job.SandboxName = "my-display-name"
+	job.RoutingID = "sb-0123456789abcdef"
+	if err := repo.AddJob(job); err != nil {
+		t.Fatalf("AddJob: %v", err)
+	}
+	got, ok := repo.GetJob(job.ID)
+	if !ok {
+		t.Fatal("GetJob: not found")
+	}
+	if got.RoutingID != job.RoutingID {
+		t.Fatalf("GetJob RoutingID = %q, want %q", got.RoutingID, job.RoutingID)
+	}
+
+	listed := repo.ListJobs()
+	if len(listed) != 1 {
+		t.Fatalf("ListJobs returned %d rows", len(listed))
+	}
+	if listed[0].RoutingID != job.RoutingID {
+		t.Fatalf("ListJobs RoutingID = %q, want %q", listed[0].RoutingID, job.RoutingID)
+	}
+	if listed[0].UpdatedAtRaw == "" {
+		t.Fatal("ListJobs dropped UpdatedAtRaw: the outbox claim degenerates to a formatted timestamp")
+	}
+
+	// An update keeps the routing key (upsert must not write an empty one).
+	if err := repo.UpdateJob(job.ID, func(j *sandpod.Job) { j.Status = sandpod.JobStatusCompleted }); err != nil {
+		t.Fatalf("UpdateJob: %v", err)
+	}
+	after, _ := repo.GetJob(job.ID)
+	if after.RoutingID != job.RoutingID {
+		t.Fatalf("UpdateJob lost the routing key: %q", after.RoutingID)
+	}
+}
+
+// "No limit" must still mean "this owner's rows". limit<=0 used to fall through
+// to List(), i.e. every tenant's sandboxes.
+func TestSandboxRepo_ListByOwnerPageUnlimitedStaysScoped(t *testing.T) {
+	db, err := sqldb.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	repo := sqldb.NewSandboxRepo(db)
+	now := time.Now().UTC()
+	for i, owner := range []string{"alice", "alice", "bob"} {
+		name := fmt.Sprintf("sb-%d", i)
+		if err := repo.Add(&sandpod.SandboxInfo{
+			Name: name, DisplayName: name, Owner: owner, CreatedAt: now, LastActivity: now,
+		}); err != nil {
+			t.Fatalf("Add %s: %v", name, err)
+		}
+	}
+
+	if got := repo.ListByOwnerPage("alice", 0, 0); len(got) != 2 {
+		t.Fatalf("unlimited alice page = %d rows, want 2", len(got))
+	}
+	for _, sb := range repo.ListByOwnerPage("alice", 0, 0) {
+		if sb.Owner != "alice" {
+			t.Fatalf("another tenant's sandbox %q leaked into the page", sb.Name)
+		}
+	}
+	if got := repo.ListByOwnerPage("alice", 0, 1); len(got) != 1 {
+		t.Fatalf("unlimited page with offset = %d rows, want 1", len(got))
+	}
+}
+
+// desktop is set through Update (a create that recognises the image); the
+// ON CONFLICT branch used to drop it.
+func TestSandboxRepo_UpdateKeepsDesktop(t *testing.T) {
+	db, err := sqldb.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	repo := sqldb.NewSandboxRepo(db)
+	now := time.Now().UTC()
+	if err := repo.Add(&sandpod.SandboxInfo{Name: "d1", DisplayName: "d1", Owner: "alice", CreatedAt: now, LastActivity: now}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := repo.Update("d1", func(s *sandpod.SandboxInfo) { s.Desktop = true }); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	got, ok := repo.Get("d1")
+	if !ok || !got.Desktop {
+		t.Fatalf("desktop was lost on update: %+v", got)
+	}
+}
+
+// A heartbeat is proof of life: it must clear OFFLINE, and SetOnline must
+// refresh last_heartbeat or the next liveness sweep marks the worker down again.
+func TestPoderRepo_LivenessRoundTrip(t *testing.T) {
+	db, err := sqldb.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	repo := sqldb.NewPoderRepo(db)
+	if _, err := repo.Register(newPoderReq("p1", "us", "local")); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	repo.SetOffline("p1")
+	if got, _ := repo.Get("p1"); got.State != sandpod.PoderStateOffline {
+		t.Fatalf("state after SetOffline = %s", got.State)
+	}
+	if err := repo.Heartbeat("p1", &sandpod.HeartbeatRequest{}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if got, _ := repo.Get("p1"); got.State != sandpod.PoderStateOnline {
+		t.Fatal("a heartbeat did not bring an OFFLINE worker back ONLINE")
+	}
+
+	// SetOnline must move last_heartbeat forward: a stale value is what the
+	// liveness sweep reads.
+	repo.SetOffline("p1")
+	before, _ := repo.Get("p1")
+	time.Sleep(2 * time.Millisecond)
+	if err := repo.SetOnline("p1"); err != nil {
+		t.Fatalf("SetOnline: %v", err)
+	}
+	after, _ := repo.Get("p1")
+	if !after.LastHeartbeat.After(before.LastHeartbeat) {
+		t.Fatalf("SetOnline left last_heartbeat at %v", after.LastHeartbeat)
 	}
 }
