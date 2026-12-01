@@ -8,7 +8,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+### Security
+
+- **An egress allow-list entry `*.example.com` matched `evilexample.com`.** The
+  rule is stored as `.example.com` (the leading dot is the label boundary), but
+  the matcher stripped the first byte again before the suffix test, so any
+  registry-registered look-alike passed the allow-list — and the same matcher
+  backs the TLS-termination exclude list. Wildcards now match only names under
+  the domain, and `*.a*b.com` / `*.*.example.com` are refused at policy load
+  instead of silently matching nothing.
+
 ### Fixed
+
+- **Egress: four things that broke or leaked while running.** From a review of
+  `pkg/egress`:
+
+  - **Terminated TLS could never complete when the client pipelined.** The
+    hijacked reader was wrapped *around* the TLS connection instead of *under*
+    it, so the ClientHello the client sent immediately after its CONNECT was
+    either invisible to the TLS server or read as ciphertext by the HTTP server.
+    It is now the TLS server's connection, and the HTTP server sees only
+    decrypted bytes. The per-tunnel transport is also closed with its tunnel.
+  - **Per-host leaf certificates were cached forever.** A leaf signed for 24
+    hours was returned from the cache indefinitely; the day after the agent
+    started, every terminated HTTPS request failed with an expired-certificate
+    error. Leaves are renewed shortly before expiry, and the cache is bounded
+    (the names come from the sandbox).
+  - **A rotated CA kept its old `trust-bundle.pem`.** The bundle was reused if it
+    existed, so after a CA rotation every client failed with unknown authority.
+    It is regenerated unless it carries the current CA.
+  - **SigV4 re-signing was wrong outside S3**: a body without
+    `X-Amz-Content-Sha256` was signed as `UNSIGNED-PAYLOAD` (STS, EC2, DynamoDB,
+    IAM, Bedrock reject it), the canonical query was sorted before being
+    normalised, repeated headers were read as one value, and the session token
+    was set after signing. Each is fixed; the published-example signature test
+    still matches.
+  - A masked file's fake name now carries a digest of its source path: two
+    `config.json` files in different directories used to overwrite one another
+    in the fake directory.
+  - A credential injected into **cleartext** (the opt-in
+    `-credential-allow-plaintext` path) was not recorded on the audit event —
+    the highest-risk path was the one that stayed silent. It is recorded now.
+  - The decider's verdict cache canonicalises its key and drops itself when it
+    reaches 4096 fresh entries, so a sandbox probing random names in one TTL
+    cannot grow it without bound. `Masker`'s plaintext flag is atomic and
+    `LinkAWS` reads the sentinel maps under the lock.
 
 - **`sandrpod-agent`: leaked temp directories, a frozen credential, a silent
   masking gap.** From a review of `cmd/agent`:

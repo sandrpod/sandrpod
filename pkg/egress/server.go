@@ -272,7 +272,9 @@ func (s *Server) decide(ctx context.Context, host string, port int) Verdict {
 	if s.opts.Decide == nil {
 		return s.policy.Load().Decide(host, port)
 	}
-	key := host + ":" + itoa(port)
+	// Canonical form, so "API.example.com." and "api.example.com" share one
+	// entry (and one control-plane round trip).
+	key := canonicalHost(host) + ":" + itoa(port)
 	if len(key) > 512 {
 		// A name longer than this is not a destination anyone resolves; it is
 		// a way to grow the cache for free.
@@ -313,6 +315,12 @@ func (s *Server) decide(ctx context.Context, host string, port int) Verdict {
 				if now.After(c.until) {
 					delete(s.verdicts, k)
 				}
+			}
+			if len(s.verdicts) >= 4096 {
+				// Everything is still fresh: a sandbox probing tens of
+				// thousands of names inside one TTL. Dropping the map costs a
+				// few extra decisions and keeps memory bounded.
+				s.verdicts = map[string]cachedVerdict{}
 			}
 		}
 		s.verdicts[key] = cachedVerdict{verdict: v, until: time.Now().Add(ttl)}

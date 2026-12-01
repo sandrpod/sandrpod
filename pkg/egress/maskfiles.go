@@ -15,6 +15,8 @@ package egress
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -59,9 +61,12 @@ func (m *Masker) MaskFile(path, dir string) (*MaskedFile, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("egress: mask dir: %w", err)
 	}
-	// Keep the base name: some tools derive the path from it, and a 1:1 mapping
-	// keeps the fake directory readable in a log.
-	fake := filepath.Join(dir, filepath.Base(path))
+	// Keep the base name — some tools derive the path from it — but prefix it
+	// with a short digest of the full path: two masked files called config.json
+	// in different directories used to land on the same fake, and whichever was
+	// written last silently replaced the other's contents.
+	sum := sha256.Sum256([]byte(path))
+	fake := filepath.Join(dir, hex.EncodeToString(sum[:4])+"-"+filepath.Base(path))
 	if err := os.WriteFile(fake, out, 0o600); err != nil {
 		return nil, fmt.Errorf("egress: write masked %s: %w", fake, err)
 	}

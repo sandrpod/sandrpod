@@ -77,8 +77,21 @@ type CA struct {
 	certPath string
 
 	mu    sync.Mutex
-	leafs map[string]*tls.Certificate
+	leafs map[string]leaf
 }
+
+// leaf is a cached per-host certificate and when it stops being valid. The
+// cache is checked on every use: a leaf signed for 24 hours that is simply
+// returned forever turns every terminated HTTPS request into a certificate
+// error the day after the agent started.
+type leaf struct {
+	cert     *tls.Certificate
+	notAfter time.Time
+}
+
+// leafCacheMax bounds the cache. The destination names come from the sandbox,
+// and a wildcard allow-list makes new ones free to mint.
+const leafCacheMax = 1024
 
 // LoadOrCreateCA reads the CA pair from dir, generating one on first run.
 // Persisting it matters: a CA that changes every restart forces every tool in
@@ -137,7 +150,7 @@ func parseCA(certPEM, keyPEM []byte) (*CA, error) {
 	if !ok {
 		return nil, fmt.Errorf("key is not a signer")
 	}
-	return &CA{cert: cert, key: signer, certPEM: certPEM, leafs: map[string]*tls.Certificate{}}, nil
+	return &CA{cert: cert, key: signer, certPEM: certPEM, leafs: map[string]leaf{}}, nil
 }
 
 // generateCA makes an ECDSA P-256 CA. ECDSA over RSA because leaf signing
@@ -182,7 +195,7 @@ func generateCA() (*CA, error) {
 		key:     key,
 		certPEM: certPEM,
 		keyPEM:  keyPEM,
-		leafs:   map[string]*tls.Certificate{},
+		leafs:   map[string]leaf{},
 	}, nil
 }
 
@@ -201,13 +214,21 @@ func (c *CA) CertPEM() []byte { return c.certPEM }
 // server name. Certificates are cached per name and rotated LeafTTL before
 // expiry (default 24h in the past, so effectively per process start).
 func (c *CA) leafFor(serverName string, ttl time.Duration) (*tls.Certificate, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cert, ok := c.leafs[serverName]; ok {
-		return cert, nil
-	}
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Renew a little before expiry, not at it: a client that caches the
+	// certificate across the boundary would otherwise fail on its next
+	// connection. The window is a quarter of the TTL, at most an hour, so a
+	// short TTL is not renewed on every request.
+	renewBefore := ttl / 4
+	if renewBefore > time.Hour {
+		renewBefore = time.Hour
+	}
+	if l, ok := c.leafs[serverName]; ok && time.Now().Add(renewBefore).Before(l.notAfter) {
+		return l.cert, nil
 	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -238,7 +259,12 @@ func (c *CA) leafFor(serverName string, ttl time.Duration) (*tls.Certificate, er
 		Certificate: [][]byte{der, c.cert.Raw},
 		PrivateKey:  key,
 	}
-	c.leafs[serverName] = cert
+	if len(c.leafs) >= leafCacheMax {
+		// Simple, and it cannot grow past the cap: a sandbox churning through
+		// random names must not turn into unbounded key generation and memory.
+		c.leafs = map[string]leaf{}
+	}
+	c.leafs[serverName] = leaf{cert: cert, notAfter: tmpl.NotAfter}
 	return cert, nil
 }
 
@@ -284,7 +310,10 @@ func (c *CA) trustBundlePath() (string, error) {
 		return "", fmt.Errorf("egress: ca has no path")
 	}
 	bundle := filepath.Join(filepath.Dir(c.certPath), "trust-bundle.pem")
-	if _, err := os.Stat(bundle); err == nil {
+	// Reuse the file only if it actually carries this CA. A rotated ca.pem left
+	// the old bundle behind, and every client that trusted it then failed with
+	// unknown authority until someone deleted the file by hand.
+	if existing, err := os.ReadFile(bundle); err == nil && bytes.Contains(existing, c.certPEM) {
 		return bundle, nil
 	}
 	body := append([]byte{}, c.certPEM...)

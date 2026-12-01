@@ -27,8 +27,10 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -123,15 +125,20 @@ func run(listen, socks, token, policyJSON, policyFile string) error {
 	return nil
 }
 
-// splitAddr parses "host:port" into a bindable host and a fixed port.
+// splitAddr parses "host:port" into a bindable host and a fixed port. The host
+// is returned without IPv6 brackets — it is passed to net.JoinHostPort, which
+// adds them back — and the port must be the whole tail: Sscanf("%d") used to
+// accept "8080abc" and keep "[::1]" bracketed.
 func splitAddr(addr string) (string, int, error) {
-	i := strings.LastIndexByte(addr, ':')
-	if i <= 0 || i == len(addr)-1 {
-		return "", 0, fmt.Errorf("%q is not host:port", addr)
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, fmt.Errorf("%q is not host:port: %w", addr, err)
 	}
-	host := addr[:i]
-	var port int
-	if _, err := fmt.Sscanf(addr[i+1:], "%d", &port); err != nil || port < 1 || port > 65535 {
+	if host == "" {
+		return "", 0, fmt.Errorf("%q has no host", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
 		return "", 0, fmt.Errorf("%q has no usable port", addr)
 	}
 	return host, port, nil

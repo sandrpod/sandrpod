@@ -28,11 +28,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 )
@@ -73,8 +75,9 @@ type Masker struct {
 	// looking only for the sentinel would silently skip the signature — the
 	// request would go upstream signed with a key id it does not match.
 	awsByReal map[string]awsPair
-	// plaintext allowed: substitution on cleartext requests
-	allowPlaintext bool
+	// plaintext allowed: substitution on cleartext requests. Atomic: the proxy
+	// reads it per request while an operator may flip it.
+	allowPlaintext atomic.Bool
 }
 
 type awsPair struct {
@@ -119,6 +122,8 @@ func NewMasker(values map[string]string) (*Masker, error) {
 // like any other value; the link is what lets the proxy notice that a request
 // signed with the sentinel key must be re-signed with the real secret.
 func (m *Masker) LinkAWS(accessKey, secret, sessionToken string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	sentinel, ok := m.byName[accessKey]
 	if !ok {
 		return fmt.Errorf("aws access key id %q is not masked", accessKey)
@@ -126,8 +131,6 @@ func (m *Masker) LinkAWS(accessKey, secret, sessionToken string) error {
 	if _, ok := m.byName[secret]; !ok {
 		return fmt.Errorf("aws secret %q is not masked", secret)
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	pair := awsPair{
 		accessKey:    m.bySentinel[m.byName[accessKey]].Value,
 		secret:       m.bySentinel[m.byName[secret]].Value,
@@ -148,10 +151,10 @@ func sessionTokenValue(m *Masker, name string) string {
 // SetAllowPlaintext permits substitution on cleartext requests. Off by default,
 // because it hands the real value to the network path; enabled only by an
 // operator who explicitly asked for it.
-func (m *Masker) SetAllowPlaintext(v bool) { m.allowPlaintext = v }
+func (m *Masker) SetAllowPlaintext(v bool) { m.allowPlaintext.Store(v) }
 
 // AllowsPlaintext reports the setting (used by the proxy's refusal message).
-func (m *Masker) AllowsPlaintext() bool { return m.allowPlaintext }
+func (m *Masker) AllowsPlaintext() bool { return m.allowPlaintext.Load() }
 
 // Env returns the sandbox-facing environment: each masked name set to its
 // sentinel. The caller merges this over the inherited environment, so the real
@@ -339,12 +342,34 @@ func (m *Masker) ResignAWS(req *http.Request) (bool, error) {
 		return false, nil
 	}
 
+	// The session token is a signed header when the credential has one; it must
+	// be in place before the canonical headers are read, or a standalone call
+	// signs the sentinel and sends the real value.
+	if pair.sessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", pair.sessionToken)
+	}
+
 	payloadHash := req.Header.Get("X-Amz-Content-Sha256")
 	if payloadHash == "" {
-		// No pre-hashed body: hash what will actually be sent.
-		payloadHash = "UNSIGNED-PAYLOAD"
-		if req.ContentLength == 0 {
+		switch {
+		case req.ContentLength == 0:
 			payloadHash = emptySHA256
+		case req.Body != nil:
+			// UNSIGNED-PAYLOAD is an S3 idiom. Every other service (STS, EC2,
+			// DynamoDB, IAM, Bedrock…) rejects it and answers
+			// SignatureDoesNotMatch, so the body is hashed here.
+			body, err := io.ReadAll(io.LimitReader(req.Body, maxSigV4Body+1))
+			if err != nil {
+				return false, fmt.Errorf("sigv4: read body to hash it: %w", err)
+			}
+			if int64(len(body)) > maxSigV4Body {
+				return false, fmt.Errorf("sigv4: request body exceeds %d bytes and carries no "+
+					"X-Amz-Content-Sha256; refusing to sign a request this proxy cannot hash", int64(maxSigV4Body))
+			}
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			payloadHash = hexSHA256(body)
+		default:
+			payloadHash = "UNSIGNED-PAYLOAD"
 		}
 	}
 
@@ -370,7 +395,13 @@ func (m *Masker) ResignAWS(req *http.Request) (bool, error) {
 		case "host":
 			canonicalHeaders.WriteString(req.Host)
 		default:
-			canonicalHeaders.WriteString(strings.TrimSpace(req.Header.Get(name)))
+			// SigV4 canonicalises repeated headers as one comma-separated value;
+			// Header.Get keeps only the first.
+			vals := req.Header.Values(name)
+			for i := range vals {
+				vals[i] = strings.TrimSpace(vals[i])
+			}
+			canonicalHeaders.WriteString(strings.Join(vals, ","))
 		}
 		canonicalHeaders.WriteString("\n")
 	}
@@ -400,14 +431,12 @@ func (m *Masker) ResignAWS(req *http.Request) (bool, error) {
 
 	req.Header.Set("Authorization", fmt.Sprintf("%s Credential=%s/%s, SignedHeaders=%s, Signature=%s",
 		awsSigV4Prefix, pair.accessKey, credentialScope, scope.SignedList, signature))
-	if pair.sessionToken != "" {
-		// The session token is part of the signed headers when present; the
-		// value sent must be the real one, or the upstream rejects the request
-		// with a signature mismatch.
-		req.Header.Set("X-Amz-Security-Token", pair.sessionToken)
-	}
 	return true, nil
 }
+
+// maxSigV4Body bounds what can be read to compute a payload hash. Beyond it the
+// proxy refuses to sign rather than send a signature the server will reject.
+const maxSigV4Body = 8 << 20
 
 const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
@@ -440,7 +469,10 @@ func canonicalQueryString(u *url.URL) string {
 			continue
 		}
 		k, v, _ := strings.Cut(pair, "=")
-		params = append(params, param{key: k, val: v})
+		// Normalise first: the sort must order the bytes that go on the wire.
+		// Sorting raw input while emitting normalised output put the pairs in a
+		// different order than the server derives.
+		params = append(params, param{key: normalizePercent(k), val: normalizePercent(v)})
 	}
 	sort.Slice(params, func(i, j int) bool {
 		if params[i].key != params[j].key {
@@ -453,12 +485,9 @@ func canonicalQueryString(u *url.URL) string {
 		if i > 0 {
 			b.WriteByte('&')
 		}
-		// The parameters already arrive percent-encoded from the client; only
-		// the unreserved escapes are normalised, which is what the spec says
-		// (RFC 3986 uppercase hex).
-		b.WriteString(normalizePercent(p.key))
+		b.WriteString(p.key)
 		b.WriteByte('=')
-		b.WriteString(normalizePercent(p.val))
+		b.WriteString(p.val)
 	}
 	return b.String()
 }

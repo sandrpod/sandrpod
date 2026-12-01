@@ -289,11 +289,10 @@ func (r Rule) matches(host string, port int) bool {
 		return r.Host == host
 	}
 	if r.Wildcard {
-		suffix := r.Host[1:] // ".example.com"
-		// `*.example.com` covers a.example.com and a.b.example.com but not
-		// example.com itself — matching sandbox-runtime, and matching what
-		// an operator writing "*.example.com" means.
-		return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
+		// r.Host is stored as ".example.com" (the leading dot is the label
+		// boundary). Stripping it again turned `*.example.com` into
+		// "*example.com" and matched evilexample.com — a whitelist bypass.
+		return strings.HasSuffix(host, r.Host) && len(host) > len(r.Host)
 	}
 	return r.Host == host
 }
@@ -346,12 +345,22 @@ func compileRule(raw string) (Rule, error) {
 		return r, nil
 	}
 	if strings.HasPrefix(host, "*.") {
-		if len(host) <= 3 {
+		rest := strings.TrimPrefix(host[1:], ".")
+		if len(rest) == 0 {
 			return Rule{}, fmt.Errorf("%q: wildcard needs a domain after it", raw)
+		}
+		// Only one leading wildcard label: `*.a*b.com` and `*.*.example.com`
+		// used to be accepted here and then matched nothing (or, worse,
+		// matched by accident).
+		if strings.Contains(rest, "*") {
+			return Rule{}, fmt.Errorf("%q: `*` is only supported as a leading `*.` label", raw)
+		}
+		if err := validateHostname(rest); err != nil {
+			return Rule{}, fmt.Errorf("%q: %w", raw, err)
 		}
 		// canonicalHost strips a trailing dot; a rule stored as
 		// "*.example.com." could never match "a.example.com".
-		r.Host = "." + canonicalHost(strings.TrimPrefix(host[1:], "."))
+		r.Host = "." + canonicalHost(rest)
 		r.Wildcard = true
 		return r, nil
 	}
@@ -465,5 +474,7 @@ func matchDomain(pattern, host string) bool {
 	if r.Port != 0 {
 		return false
 	}
-	return r.matches(host, 0)
+	// Exclude lists see the destination as the request named it; rules are
+	// stored canonical, so compare in the same form.
+	return r.matches(canonicalHost(host), 0)
 }

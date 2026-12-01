@@ -65,7 +65,12 @@ func (s *Server) terminate(w http.ResponseWriter, r *http.Request, host string, 
 		return
 	}
 
-	tlsConn := tls.Server(client, &tls.Config{
+	// The hijacked reader may already hold bytes the client pipelined after its
+	// CONNECT request (some clients send ClientHello without waiting for the
+	// 200). The TLS server must see them, so it wraps the buffered connection;
+	// nothing above the TLS layer may read the raw stream, or the http.Server
+	// would be handed ciphertext.
+	tlsConn := tls.Server(withBuffered(client, brw), &tls.Config{
 		Certificates: []tls.Certificate{*cert},
 		// HTTP/1.1 only: the masking handler speaks HTTP/1.1, and negotiating
 		// h2 would silently skip substitution for every request that used it.
@@ -74,9 +79,13 @@ func (s *Server) terminate(w http.ResponseWriter, r *http.Request, host string, 
 	})
 
 	addr := net.JoinHostPort(host, itoa(port))
-	ln := &singleConnListener{conn: withBuffered(tlsConn, brw)}
+	ln := &singleConnListener{conn: tlsConn}
+	tr, handler := s.terminatedHandler(host, port)
+	// One transport per tunnel: its idle connections belong to this tunnel and
+	// go when it does, instead of accumulating for the life of the agent.
+	defer tr.CloseIdleConnections()
 	srv := &http.Server{
-		Handler:           s.terminatedHandler(host, port),
+		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
 		// No global timeouts: a long download or an SSE stream is legitimate.
 		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
@@ -89,8 +98,8 @@ func (s *Server) terminate(w http.ResponseWriter, r *http.Request, host string, 
 // terminatedHostKey carries the CONNECT target into the handler.
 type terminatedHostKey struct{}
 
-// terminatedHandler builds the per-tunnel handler.
-func (s *Server) terminatedHandler(host string, port int) http.Handler {
+// terminatedHandler builds the per-tunnel transport and handler.
+func (s *Server) terminatedHandler(host string, port int) (*http.Transport, http.Handler) {
 	tr := s.newTransport()
 	roots := s.opts.Terminate.UpstreamRoots
 	tr.TLSClientConfig = &tls.Config{
@@ -98,7 +107,7 @@ func (s *Server) terminatedHandler(host string, port int) http.Handler {
 		RootCAs:    roots,
 		MinVersion: tls.VersionTLS12,
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return tr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.serveTerminated(w, r, tr, host, port)
 	})
 }

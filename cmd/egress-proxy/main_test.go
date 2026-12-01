@@ -11,7 +11,8 @@ func TestSplitAddr(t *testing.T) {
 	}{
 		{"0.0.0.0:8080", "0.0.0.0", 8080},
 		{"127.0.0.1:3128", "127.0.0.1", 3128},
-		{"[::]:1080", "[::]", 1080},
+		{"[::]:1080", "::", 1080}, // JoinHostPort adds the brackets back
+		{"[2001:db8::1]:8080", "2001:db8::1", 8080},
 	}
 	for _, tc := range ok {
 		host, port, err := splitAddr(tc.in)
@@ -23,7 +24,8 @@ func TestSplitAddr(t *testing.T) {
 			t.Errorf("splitAddr(%q) = %q,%d; want %q,%d", tc.in, host, port, tc.host, tc.port)
 		}
 	}
-	for _, bad := range []string{"", "8080", "localhost", "localhost:", "localhost:0", "localhost:70000"} {
+	for _, bad := range []string{"", "8080", "localhost", "localhost:", "localhost:0", "localhost:70000",
+		"0.0.0.0:8080abc", ":8080"} {
 		if _, _, err := splitAddr(bad); err == nil {
 			t.Errorf("splitAddr(%q) should fail", bad)
 		}

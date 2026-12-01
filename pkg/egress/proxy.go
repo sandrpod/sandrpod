@@ -94,10 +94,14 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	// send a bogus credential and teach the caller the wrong lesson. The
 	// operator can opt in to plaintext injection explicitly, and then the
 	// refusal becomes a substitution with a documented cost.
+	// Credentials actually put on the wire, for the audit event below. The
+	// plaintext path is the highest-risk one — the real value crosses the
+	// network in the clear — so it must not be the one that records nothing.
+	var plaintextUsed []string
 	if s.masker() != nil {
 		if s.masker().AllowsPlaintext() {
 			// Opted in: substitute in place on the cleartext request.
-			s.masker().substituteHeaders(r.Header)
+			plaintextUsed = s.masker().substituteHeaders(r.Header)
 		} else if carriesSentinel(r) {
 			s.record(Event{Kind: CodeHTTP, Host: host, Port: port, Code: CodeMaskedPlaintext,
 				Reason: "masked credential over plain HTTP", Method: r.Method})
@@ -121,7 +125,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	s.record(Event{Kind: CodeHTTP, Host: host, Port: port, Code: CodeAllowed,
-		Rule: verdict.Rule, Method: r.Method})
+		Rule: verdict.Rule, Method: r.Method, Credentials: plaintextUsed})
 
 	for k, vv := range resp.Header {
 		if hopByHop[strings.ToLower(k)] {
