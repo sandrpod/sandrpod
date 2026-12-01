@@ -5,6 +5,30 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.16
+
+A full-repository audit: security fixes on every surface, and a class of
+reliability bugs that only showed up under restarts, retries and multi-tenant
+fleets. If you run a shared fleet, the E2B surface, employee-PC agents, or any
+cloud provider other than `local`, upgrade.
+
+| Area | What changed |
+|---|---|
+| Placement | Worker selection on SQLite/PostgreSQL checked only the first required capability, so an egress+gVisor sandbox could land on a runc worker and a GPU sandbox on a CPU one. Every requirement is enforced now |
+| Orphans | A virtual machine that failed after launch (wait timeout, no public IP, cross-region create) could bill forever with no record pointing at it; providers now terminate it themselves and the scheduler keeps the ID as a last resort |
+| Cross-region | Aliyun and GCP honoured the create's region/zone for the launch but used the configured one for every other call — an instance that could not be reached, health-checked or deleted. Mismatches are refused |
+| SQL backends | The job's routing key was never persisted, so the outbox addressed sandboxes by display name, cancelling a create missed it, and status reports updated the wrong row. Also: `FOR UPDATE` on the three read-modify-write paths, and an unpaged tenant listing no longer returns the whole fleet |
+| Snapshots | Images are scoped to the sandbox that produced them, and the owner travels with the snapshot so the usual create → snapshot → delete flow keeps the image usable |
+| Credentials | Platform tokens are no longer replayed into a sandbox by the stream/WebSocket proxies; the MCP bridge no longer lets a caller's `NO_PROXY=*` bypass the egress proxy (loopback stays direct); the tray settings page no longer renders rule paths unescaped (stored XSS) |
+| Worker | The container registry leaked an entry per delete, a retried create wiped the workspace volume, and `/execute` cut any command longer than 60 seconds. All three are fixed; the worker's own state now comes from a live inspect |
+| Audit trail | The uploader wedged forever behind an empty rotated file, rotation names collided within a second, and a rotated file ending mid-line was never drained |
+| SDKs and CLI | `mcp add` could overwrite `mcp.json` with a single server after a transient read error; `create` waited 15 minutes on a 4xx (and reported a same-name 409 as success); `fs upload` reported success for failed uploads; every client-side timeout that fired just before the server answered was raised or buffered |
+| Opt-in cleanup | `Cleanup()` on **all eight** providers now refuses unless `SANDRPOD_<PROVIDER>_ALLOW_CLEANUP=1` is set: it deletes every tenant's instances in the region, and had no guard on six of them |
+
+Also: `STOPPED` sandboxes are no longer re-stopped by the idle reaper (their
+lifecycle is the retention window), a GPU sandbox with no TTL is clamped to the
+configured maximum, and AWS registers only when a credential actually resolves.
+
 ## 0.13.15
 
 A deleted machine can register again.

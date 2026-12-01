@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+## [0.13.16] - 2026-12-01
+
 ### Security
 
 - **Cloud providers: a cross-region create produced an unreachable, undeletable
@@ -34,6 +36,95 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
   Both are pinned to `localhost,127.0.0.1,::1`, last: loopback is the
   container's own namespace and never leaves it, and sent to the proxy (which
   refuses loopback) it broke `curl localhost:…` inside a walled sandbox.
+
+
+- **SQL placement checked only the first required capability, and an unlimited
+  tenant page returned every tenant.** From a review of `pkg/sandpod`,
+  `pkg/store`, `pkg/tunnel`:
+
+  - `poderRepo.SelectBestFor` filtered on `require[0]` alone, and the scheduler
+    legitimately asks for several at once (`egress` + `gvisor`, `egress` +
+    `gpu`). On SQLite/PostgreSQL a gVisor sandbox with an egress policy was
+    placed on an ordinary runc worker — reported as isolated, running without
+    the boundary — and a GPU sandbox on a worker with no GPU. Every required
+    capability is a condition in the query now.
+  - `sandboxRepo.ListByOwnerPage` fell through to `List()` when `limit <= 0`,
+    i.e. an unpaged tenant request returned the whole fleet. It filters by
+    owner at every limit, and applies the offset in Go when there is none.
+
+
+- **Control plane: snapshots were fleet-readable, and credentials reached the
+  sandbox.** From a review of `pkg/server`:
+
+  - `GET /api/v1/snapshots` listed every snapshot on every online worker with no
+    ownership filter, and `DELETE` by tag removed it from every worker — so any
+    authenticated key could list and delete another tenant's image. Both are
+    scoped to the sandbox the image was committed from now (admin bypasses),
+    and a non-admin's delete is narrowed to the workers holding their own copy.
+    Because the usual reason to snapshot is to delete the sandbox and keep the
+    image, the worker also records the owner on the image
+    (`sandrpod.snapshot-owner`, sent by the control plane — never taken from the
+    caller — and always written so a base image cannot pass one on); with the
+    source record gone, that owner decides. Snapshots committed by an older
+    worker carry no owner and stay admin-only once their sandbox is deleted.
+  - `GET /api/v1/sandboxes/stream` replayed every request header into the
+    worker, including `X-Sandrpod-Token` and `Authorization`; the WebSocket
+    relay did the same with a raw request head. The worker binary is controlled
+    by the (semi-trusted) end user in employee-PC mode, so a forwarded platform
+    credential is one they can replay against the control plane. Both strip the
+    platform credentials; the streaming proxy keeps only a Bearer that is *not*
+    a platform credential (the MCP token the in-sandbox bridge needs). An
+    embedding build's own credential scheme is consulted too, so its bearer is
+    not mistaken for the sandbox's — with the proxied request's context, since
+    such a scheme may only accept a token that its middleware vetted (the
+    hosted build's OAuth access tokens).
+  - The MCP surface spliced tool-supplied sandbox and context names into REST
+    paths with escaping alone. `url.PathEscape` leaves `.` and `..` unchanged
+    and the mux cleans the path before routing, so `sandbox: ".."` addressed a
+    different route; such names are refused. The exec tool's `?sandbox=` is
+    query-escaped like every other query value (a `+` or `&` in a name
+    otherwise changed the request).
+
+
+- **Toolbox: three gate bypasses and a case-sensitive blacklist.** From a
+  review of `pkg/toolbox`:
+
+  - The read/write blacklist compared paths case-sensitively, so on Windows
+    (`c:\windows\system32\config\SAM`, `.SSH`) and macOS (`/ETC/...`) the
+    protected system paths could be read or written.
+  - `POST /watch/create` never went through the permission gate: a caller could
+    recursively watch a hard-locked directory (`~/.ssh`) with no prompt and no
+    audit row. It is now authorized as a read of the directory.
+  - `POST /procmgr/start` with `pty:true` — what E2B's `pty.create` reaches —
+    only ran the command deny-list, skipping the interactive-shell consent that
+    `/pty/create` asks for. It asks now.
+  - A caller's `envs` could unset the sandbox's own environment
+    (`HTTP_PROXY=""`), taking a child out from behind the egress proxy. The
+    sandbox-owned variables win — but only those: `PATH`, `TERM` and the rest
+    of the caller's variables apply as before.
+
+
+- **The macOS consent dialog was an AppleScript injection.** `quoteAS` escaped
+  the quote but not the backslash, which is also an escape character in
+  AppleScript: a prompt path or reason containing `\"` closed the string and the
+  rest ran as AppleScript in the agent's process — host-side code execution,
+  outside the sandbox and the gate. Backslashes are doubled first now, CRLF/CR
+  line breaks are normalised, and the builder has tests.
+- **The mandatory write-deny matched case-sensitively.** `.GIT/hooks/pre-commit`
+  and `.git/CONFIG` were not denied on APFS or NTFS (the comparison was
+  exact-case for directories and `.git`-relative files), so an agent could plant
+  a git hook through a case variation. The rules, the walk that renders them
+  into the OS sandbox, and the walk for git directories all fold case now, and a
+  worktree's `.git` *file* is protected like the directory (it used to be
+  missed entirely).
+
+- **An egress allow-list entry `*.example.com` matched `evilexample.com`.** The
+  rule is stored as `.example.com` (the leading dot is the label boundary), but
+  the matcher stripped the first byte again before the suffix test, so any
+  registry-registered look-alike passed the allow-list — and the same matcher
+  backs the TLS-termination exclude list. Wildcards now match only names under
+  the domain, and `*.a*b.com` / `*.*.example.com` are refused at policy load
+  instead of silently matching nothing.
 
 ### Fixed
 
@@ -223,23 +314,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
     Docker instead of listing every container, a PTY exec applies the requested
     window size, and the PTY websocket dial honours the request context.
 
-### Security
-
-- **SQL placement checked only the first required capability, and an unlimited
-  tenant page returned every tenant.** From a review of `pkg/sandpod`,
-  `pkg/store`, `pkg/tunnel`:
-
-  - `poderRepo.SelectBestFor` filtered on `require[0]` alone, and the scheduler
-    legitimately asks for several at once (`egress` + `gvisor`, `egress` +
-    `gpu`). On SQLite/PostgreSQL a gVisor sandbox with an egress policy was
-    placed on an ordinary runc worker — reported as isolated, running without
-    the boundary — and a GPU sandbox on a worker with no GPU. Every required
-    capability is a condition in the query now.
-  - `sandboxRepo.ListByOwnerPage` fell through to `List()` when `limit <= 0`,
-    i.e. an unpaged tenant request returned the whole fleet. It filters by
-    owner at every limit, and applies the offset in Go when there is none.
-
-### Fixed
 
 - **SQL persistence, placement liveness and the outbox.** From the same review:
 
@@ -288,41 +362,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
     context-aware method that drains and closes the late stream, the streaming
     client is built with the tunnel, and its dial is cancellable.
 
-### Security
-
-- **Control plane: snapshots were fleet-readable, and credentials reached the
-  sandbox.** From a review of `pkg/server`:
-
-  - `GET /api/v1/snapshots` listed every snapshot on every online worker with no
-    ownership filter, and `DELETE` by tag removed it from every worker — so any
-    authenticated key could list and delete another tenant's image. Both are
-    scoped to the sandbox the image was committed from now (admin bypasses),
-    and a non-admin's delete is narrowed to the workers holding their own copy.
-    Because the usual reason to snapshot is to delete the sandbox and keep the
-    image, the worker also records the owner on the image
-    (`sandrpod.snapshot-owner`, sent by the control plane — never taken from the
-    caller — and always written so a base image cannot pass one on); with the
-    source record gone, that owner decides. Snapshots committed by an older
-    worker carry no owner and stay admin-only once their sandbox is deleted.
-  - `GET /api/v1/sandboxes/stream` replayed every request header into the
-    worker, including `X-Sandrpod-Token` and `Authorization`; the WebSocket
-    relay did the same with a raw request head. The worker binary is controlled
-    by the (semi-trusted) end user in employee-PC mode, so a forwarded platform
-    credential is one they can replay against the control plane. Both strip the
-    platform credentials; the streaming proxy keeps only a Bearer that is *not*
-    a platform credential (the MCP token the in-sandbox bridge needs). An
-    embedding build's own credential scheme is consulted too, so its bearer is
-    not mistaken for the sandbox's — with the proxied request's context, since
-    such a scheme may only accept a token that its middleware vetted (the
-    hosted build's OAuth access tokens).
-  - The MCP surface spliced tool-supplied sandbox and context names into REST
-    paths with escaping alone. `url.PathEscape` leaves `.` and `..` unchanged
-    and the mux cleans the path before routing, so `sandbox: ".."` addressed a
-    different route; such names are refused. The exec tool's `?sandbox=` is
-    query-escaped like every other query value (a `+` or `&` in a name
-    otherwise changed the request).
-
-### Fixed
 
 - **Control plane: create/resume, GPU accounting and background loops.** From
   the same review:
@@ -353,26 +392,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
     header than the authenticator did, the rate limiters' maps had no hard cap,
     and the cloud sweeper's startup sleep ignored shutdown. All corrected.
 
-### Security
-
-- **Toolbox: three gate bypasses and a case-sensitive blacklist.** From a
-  review of `pkg/toolbox`:
-
-  - The read/write blacklist compared paths case-sensitively, so on Windows
-    (`c:\windows\system32\config\SAM`, `.SSH`) and macOS (`/ETC/...`) the
-    protected system paths could be read or written.
-  - `POST /watch/create` never went through the permission gate: a caller could
-    recursively watch a hard-locked directory (`~/.ssh`) with no prompt and no
-    audit row. It is now authorized as a read of the directory.
-  - `POST /procmgr/start` with `pty:true` — what E2B's `pty.create` reaches —
-    only ran the command deny-list, skipping the interactive-shell consent that
-    `/pty/create` asks for. It asks now.
-  - A caller's `envs` could unset the sandbox's own environment
-    (`HTTP_PROXY=""`), taking a child out from behind the egress proxy. The
-    sandbox-owned variables win — but only those: `PATH`, `TERM` and the rest
-    of the caller's variables apply as before.
-
-### Fixed
 
 - **Toolbox: leaks and stalls in the process, PTY, kernel and HTTP layers.**
   From the same review:
@@ -454,31 +473,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
     vs `my_server`) shared one file; a rewritten name carries a digest now.
     Names that were already safe keep their file, so existing tokens survive.
 
-### Security
-
-- **The macOS consent dialog was an AppleScript injection.** `quoteAS` escaped
-  the quote but not the backslash, which is also an escape character in
-  AppleScript: a prompt path or reason containing `\"` closed the string and the
-  rest ran as AppleScript in the agent's process — host-side code execution,
-  outside the sandbox and the gate. Backslashes are doubled first now, CRLF/CR
-  line breaks are normalised, and the builder has tests.
-- **The mandatory write-deny matched case-sensitively.** `.GIT/hooks/pre-commit`
-  and `.git/CONFIG` were not denied on APFS or NTFS (the comparison was
-  exact-case for directories and `.git`-relative files), so an agent could plant
-  a git hook through a case variation. The rules, the walk that renders them
-  into the OS sandbox, and the walk for git directories all fold case now, and a
-  worktree's `.git` *file* is protected like the directory (it used to be
-  missed entirely).
-
-- **An egress allow-list entry `*.example.com` matched `evilexample.com`.** The
-  rule is stored as `.example.com` (the leading dot is the label boundary), but
-  the matcher stripped the first byte again before the suffix test, so any
-  registry-registered look-alike passed the allow-list — and the same matcher
-  backs the TLS-termination exclude list. Wildcards now match only names under
-  the domain, and `*.a*b.com` / `*.*.example.com` are refused at policy load
-  instead of silently matching nothing.
-
-### Fixed
 
 - **Permissions, sandbox and prompts: session grants, races and platform
   details.** From a review of `pkg/permission`, `pkg/sandbox`, `pkg/notify`:
