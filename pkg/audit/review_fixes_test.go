@@ -300,3 +300,55 @@ func TestUploader_BackoffResetsAfterSuccess(t *testing.T) {
 		t.Fatalf("the retry never happened within the deadline (attempts=%d)", fails.Load())
 	}
 }
+
+// An oversized line that ends a rotated file without a newline must still be
+// consumed to the end: returning "no advance" left startOffset short of the
+// file size, so the file was never drained and every later file queued behind
+// it forever.
+func TestLineReader_OversizedFinalLineAtEOF(t *testing.T) {
+	const size = 128 << 10 // two bufio fragments, no newline
+	content := strings.Repeat("x", size)
+
+	lr := newLineReader(strings.NewReader(content))
+	lr.final = true
+	line, adv, err := lr.next()
+	if err != nil {
+		t.Fatalf("final oversized line: %v", err)
+	}
+	if adv != size || len(line) != 0 {
+		t.Fatalf("adv=%d len(line)=%d, want adv=%d and a skipped line", adv, len(line), size)
+	}
+
+	// On the active file the same bytes may still be completed, so they are
+	// left for the next cycle.
+	lr = newLineReader(strings.NewReader(content))
+	if _, adv, err := lr.next(); err != io.EOF || adv != 0 {
+		t.Fatalf("active oversized line: adv=%d err=%v, want io.EOF", adv, err)
+	}
+}
+
+// The file-level version of the same bug: a rotated file whose trailing
+// oversized partial line must not block the queue.
+func TestUploader_RotatedFileEndingInOversizedPartialLine(t *testing.T) {
+	dir := t.TempDir()
+	sink := newCountingSink(t)
+	rotated := filepath.Join(dir, "audit-20260101-000002.000000000.log")
+	ev, _ := json.Marshal(Event{EventID: "e1", Source: SourcePathCheck, Decision: "allow", Path: "/x"})
+	content := string(ev) + "\n" + strings.Repeat("x", 128<<10)
+	if err := os.WriteFile(rotated, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := newTestUploader(t, dir, sink)
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		if err := up.cycle(ctx); err != nil {
+			t.Fatalf("cycle %d: %v", i, err)
+		}
+	}
+	if got := sink.count(); got != 1 {
+		t.Fatalf("uploaded %d events, want 1", got)
+	}
+	if _, err := os.Stat(rotated); !os.IsNotExist(err) {
+		t.Fatal("the drained rotated file was not removed")
+	}
+}

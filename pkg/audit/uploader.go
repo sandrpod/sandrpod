@@ -511,6 +511,15 @@ func (l *lineReader) next() ([]byte, int, error) {
 				continue
 			}
 			if e != nil {
+				if e == io.EOF && l.final {
+					// The oversized line is the last thing in a closed file and
+					// has no newline. It is discarded like the rest of an
+					// oversized line, but the bytes must still count as consumed:
+					// returning 0 advance left startOffset short of the file's
+					// size, so the file was never drained or removed and every
+					// later file stalled behind it.
+					break
+				}
 				return nil, 0, e
 			}
 			break
