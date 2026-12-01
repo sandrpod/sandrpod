@@ -37,9 +37,16 @@ type watcher struct {
 	dir string
 }
 
+// watchBufferMax bounds what a watcher holds for a poller that stops polling.
+// The events are basenames, so this is about memory growth, not content.
+const watchBufferMax = 1000
+
 func (w *watcher) append(ev WatchEvent) {
 	w.mu.Lock()
 	w.buf = append(w.buf, ev)
+	if len(w.buf) > watchBufferMax {
+		w.buf = w.buf[len(w.buf)-watchBufferMax:]
+	}
 	w.mu.Unlock()
 }
 
@@ -59,6 +66,16 @@ func (w *watcher) drain() []WatchEvent {
 type WatchManager struct {
 	mu       sync.Mutex
 	watchers map[string]*watcher
+}
+
+// CloseAll stops every watcher, for shutdown.
+func (m *WatchManager) CloseAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, w := range m.watchers {
+		_ = w.fsw.Close()
+		delete(m.watchers, id)
+	}
 }
 
 // NewWatchManager builds an empty manager.

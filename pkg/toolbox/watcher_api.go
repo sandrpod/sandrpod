@@ -12,7 +12,10 @@ package toolbox
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+
+	"github.com/sandrpod/sandrpod/pkg/permission"
 )
 
 func (s *Server) watchCreateHandler(w http.ResponseWriter, r *http.Request) {
@@ -28,7 +31,19 @@ func (s *Server) watchCreateHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
-	id, err := s.watchManager().Create(req.Path, req.Recursive)
+	// A watcher reads the directory's names for as long as it lives, so it
+	// goes through the same gate as a read: without this, a caller could watch
+	// a hard-locked directory (~/.ssh) and never see a prompt or an audit row.
+	safe, err := s.executor.resolveAndAuthorize(r.Context(), req.Path, permission.ModeRead, "files.watch")
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrAccessDenied) {
+			status = http.StatusForbidden
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	id, err := s.watchManager().Create(safe, req.Recursive)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

@@ -107,6 +107,7 @@ func installMCPBridge(ctx context.Context, server *toolbox.Server) *mcpbridge.Ch
 		return nil
 	}
 
+	explicitConfig := *mcpConfig != ""
 	path := *mcpConfig
 	if path == "" {
 		path = mcpbridge.DefaultConfigPath()
@@ -121,7 +122,9 @@ func installMCPBridge(ctx context.Context, server *toolbox.Server) *mcpbridge.Ch
 			log.Printf("MCP bridge: could not persist %s into the volume: %v", filepath.Join(home, ".sandrpod"), perr)
 		} else if moved {
 			log.Printf("MCP bridge: ~/.sandrpod moved onto the workspace volume (survives a container rebuild)")
-			path = mcpbridge.DefaultConfigPath() // re-resolve through the new link
+			if !explicitConfig {
+				path = mcpbridge.DefaultConfigPath() // re-resolve through the new link
+			}
 		}
 	}
 

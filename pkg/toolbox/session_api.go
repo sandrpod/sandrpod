@@ -226,7 +226,7 @@ func (s *Server) sessionCommandHandler(w http.ResponseWriter, r *http.Request, s
 	}{
 		CommandId: cmd.ID,
 		Command:   cmd.Command,
-		ExitCode:  cmd.ExitCode,
+		ExitCode:  cmd.ExitCodeNow(),
 		Output:    string(output),
 	}
 

@@ -30,6 +30,22 @@ type PtySession struct {
 	StartedAt    time.Time
 	LastActivity time.Time
 	closed       atomic.Bool
+
+	// activity is LastActivity for the I/O goroutines: two of them write it
+	// concurrently, and a plain time.Time write is a data race (and a torn
+	// read for anyone asking how idle the session is).
+	activity atomic.Int64
+}
+
+// Touch marks the session active now.
+func (s *PtySession) Touch() { s.activity.Store(time.Now().UnixNano()) }
+
+// LastActive returns the last I/O time, falling back to the creation time.
+func (s *PtySession) LastActive() time.Time {
+	if n := s.activity.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return s.StartedAt
 }
 
 // PtyManager tracks all active PTY sessions.
@@ -134,10 +150,26 @@ func (m *PtyManager) CloseSession(id string) error {
 	if session.closed.CompareAndSwap(false, true) {
 		session.Pty.Close()
 		if session.Cmd != nil && session.Cmd.Process != nil {
-			session.Cmd.Process.Kill()
+			_ = session.Cmd.Process.Kill()
+			// Reap: a killed child is a zombie until it is waited for, and a
+			// long-lived toolbox used to accumulate one per session.
+			go func() { _ = session.Cmd.Wait() }()
 		}
 	}
 	return nil
+}
+
+// CloseAllSessions closes every PTY session, for shutdown.
+func (m *PtyManager) CloseAllSessions() {
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.sessions))
+	for id := range m.sessions {
+		ids = append(ids, id)
+	}
+	m.mu.RUnlock()
+	for _, id := range ids {
+		_ = m.CloseSession(id)
+	}
 }
 
 // ResizeSession updates the terminal dimensions for an existing PTY session.
@@ -214,7 +246,7 @@ func (h *PtyHandler) HandleWebSocket(conn *websocket.Conn, sessionID string) err
 				closeOnce.Do(func() { close(done) })
 				return
 			}
-			session.LastActivity = time.Now()
+			session.Touch()
 			if err := conn.WriteMessage(websocket.BinaryMessage, buf[:n]); err != nil {
 				fmt.Printf("WebSocket write error: %v\n", err)
 				closeOnce.Do(func() { close(done) })
@@ -240,7 +272,7 @@ func (h *PtyHandler) HandleWebSocket(conn *websocket.Conn, sessionID string) err
 				return
 			}
 
-			session.LastActivity = time.Now()
+			session.Touch()
 
 			// A browser terminal sends the obvious thing: a JSON control
 			// frame. Without this it is written to the shell and appears on
@@ -250,15 +282,19 @@ func (h *PtyHandler) HandleWebSocket(conn *websocket.Conn, sessionID string) err
 				continue
 			}
 
-			// Handle terminal resize commands encoded as Telnet NAWS sequences.
-			if len(msg) >= 6 && msg[0] == 0xFF && msg[1] == 0xFD && msg[2] == 0x1C {
-				// IAC SB NAWS <Cols> <Rows> IAC SE
-				if len(msg) >= 8 && msg[5] == 0xFF && msg[6] == 0xFF {
-					width := int(msg[3])<<8 | int(msg[4])
-					height := int(msg[5])<<8 | int(msg[6])
-					h.manager.ResizeSession(sessionID, width, height)
-					continue
-				}
+			// Telnet NAWS subnegotiation (RFC 1073):
+			//   IAC SB NAWS <cols-hi cols-lo> <rows-hi rows-lo> IAC SE
+			// NAWS is option 31 (0x1F); older clients of this bridge sent 0x1C,
+			// so both are accepted. The old check required msg[5]==msg[6]==0xFF
+			// and read the height from those two bytes as well, so it "worked"
+			// only by resizing to 65535.
+			if len(msg) >= 9 && msg[0] == 0xFF && msg[1] == 0xFA &&
+				(msg[2] == 0x1F || msg[2] == 0x1C) &&
+				msg[7] == 0xFF && msg[8] == 0xF0 {
+				width := int(msg[3])<<8 | int(msg[4])
+				height := int(msg[5])<<8 | int(msg[6])
+				h.manager.ResizeSession(sessionID, width, height)
+				continue
 			}
 
 			// Write the message to the PTY stdin.

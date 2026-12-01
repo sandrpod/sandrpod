@@ -29,8 +29,12 @@ type Session struct {
 
 // SessionCommand represents a single command executed within a session.
 type SessionCommand struct {
-	ID        string
-	Command   string
+	ID      string
+	Command string
+
+	// exitMu guards ExitCode: the waiter sets it while a list/status request
+	// may be reading it.
+	exitMu    sync.Mutex
 	ExitCode  *int
 	LogFile   string
 	ExitFile  string
@@ -204,6 +208,20 @@ func (m *SessionManager) List() []*Session {
 }
 
 // ToDTO converts the session to its API response representation.
+// ExitCodeNow returns the exit code under the command's lock.
+func (c *SessionCommand) ExitCodeNow() *int {
+	c.exitMu.Lock()
+	defer c.exitMu.Unlock()
+	return c.ExitCode
+}
+
+// SetExitCode records the exit code under the command's lock.
+func (c *SessionCommand) SetExitCode(code int) {
+	c.exitMu.Lock()
+	c.ExitCode = &code
+	c.exitMu.Unlock()
+}
+
 func (s *Session) ToDTO() *SessionDTO {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -213,7 +231,7 @@ func (s *Session) ToDTO() *SessionDTO {
 		commands = append(commands, &SessionCommandDTO{
 			ID:        cmd.ID,
 			Command:   cmd.Command,
-			ExitCode:  cmd.ExitCode,
+			ExitCode:  cmd.ExitCodeNow(),
 			CreatedAt: cmd.CreatedAt,
 		})
 	}

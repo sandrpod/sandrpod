@@ -328,7 +328,9 @@ func (e *Executor) ReplaceInFiles(ctx context.Context, files []string, pattern, 
 	var results []*ReplaceResult
 	for _, file := range files {
 		// Validate that each file path is within an allowed write location.
-		safe, err := e.resolveAndAuthorize(ctx, file, permission.ModeWrite, "files.replace")
+		// The operation reads the file and writes it back: authorizing only the
+		// write half let a read-only grant be used to rewrite a file.
+		safe, err := e.resolveAndAuthorize(ctx, file, permission.ModeReadWrite, "files.replace")
 		if err != nil {
 			results = append(results, &ReplaceResult{File: file, Success: false, Error: err.Error()})
 			continue

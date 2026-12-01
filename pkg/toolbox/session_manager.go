@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -129,7 +130,7 @@ func (m *SessionManager) waitForCommand(sessionCommand *SessionCommand) (*Sessio
 			output = string(stripBOM(outputBytes))
 		}
 
-		sessionCommand.ExitCode = &exitCode
+		sessionCommand.SetExitCode(exitCode)
 		return &SessionExecuteResponse{
 			CommandId: sessionCommand.ID,
 			Output:    &output,
@@ -202,14 +203,20 @@ func (m *SessionManager) Cleanup(maxAge time.Duration) {
 
 	now := time.Now()
 	for id, session := range m.sessions {
-		// Use LastActivity to detect idle sessions
-		if now.Sub(session.LastActivity) > maxAge {
+		// LastActivity is written under session.mu; read it under the same lock.
+		session.mu.RLock()
+		idle := now.Sub(session.LastActivity) > maxAge
+		session.mu.RUnlock()
+		if idle {
 			session.mu.Lock()
 			session.Closed = true
 			session.mu.Unlock()
 
 			if session.Cmd != nil && session.Cmd.Process != nil {
-				session.Cmd.Process.Kill()
+				_ = session.Cmd.Process.Kill()
+				// Reap: an unwaited child stays a zombie for the life of the
+				// toolbox.
+				go func(cmd *exec.Cmd) { _ = cmd.Wait() }(session.Cmd)
 			}
 
 			os.RemoveAll(session.Dir)

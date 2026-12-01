@@ -12,12 +12,14 @@
 package toolbox
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // ProcEvent is one lifecycle/output event from a managed process. Data is
@@ -66,31 +68,99 @@ type managedProc struct {
 	mu   sync.Mutex
 	cond *sync.Cond
 	buf  []ProcEvent // stdout/stderr/pty/end events (start is emitted separately)
-	done bool
-	exit int32
+	// first is the absolute sequence number of buf[0]. A bounded buffer drops
+	// from the front, and subscribers track absolute positions so a dropped
+	// event never shifts another subscriber's cursor.
+	first   int64
+	bufSize int // bytes held in buf[].Data
+	done    bool
+	exit    int32
+	// onExit runs once, after the end event, to schedule the table entry's
+	// removal. Set by ProcManager.register.
+	onExit func()
 }
+
+// Per-process retention limits. Output is held so a late subscriber can replay
+// it; both caps exist because the buffer is otherwise the sandbox's memory.
+const (
+	procBufferMaxBytes  = 8 << 20
+	procBufferMaxEvents = 4096
+	procRetention       = 10 * time.Minute
+)
 
 // append records an event and wakes any subscribers.
 func (p *managedProc) append(ev ProcEvent) {
 	p.mu.Lock()
 	p.buf = append(p.buf, ev)
-	if ev.Type == "end" {
+	p.bufSize += len(ev.Data)
+	// Drop from the front until both caps hold. A process that prints without
+	// a subscriber used to grow unbounded.
+	for len(p.buf) > 1 && (p.bufSize > procBufferMaxBytes || len(p.buf) > procBufferMaxEvents) {
+		p.bufSize -= len(p.buf[0].Data)
+		p.buf = p.buf[1:]
+		p.first++
+	}
+	finished := false
+	if ev.Type == "end" && !p.done {
 		p.done = true
 		p.exit = ev.ExitCode
+		finished = true
 	}
 	p.cond.Broadcast()
+	cb := p.onExit
+	if finished {
+		p.onExit = nil
+	}
 	p.mu.Unlock()
+	if finished && cb != nil {
+		go cb()
+	}
 }
 
 // stream replays buffered events from the start, then follows live until the
 // process exits. fn is called for each event; if it returns an error (client
 // gone) streaming stops. Safe for multiple concurrent subscribers.
-func (p *managedProc) stream(fn func(ProcEvent) error) error {
+func (p *managedProc) stream(ctx context.Context, fn func(ProcEvent) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// cond.Wait cannot watch a context, so a cancelled subscriber wakes the
+	// waiter and finds ctx.Err() below. Without this the handler goroutine of
+	// a disconnected client stayed parked here for the life of the process.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			p.mu.Lock()
+			p.cond.Broadcast()
+			p.mu.Unlock()
+		case <-stopWatch:
+		}
+	}()
+
 	p.mu.Lock()
-	cursor := 0
+	cursor := p.first
 	for {
-		for cursor < len(p.buf) {
-			ev := p.buf[cursor]
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return err
+		}
+		if cursor < p.first {
+			// The buffer dropped events this subscriber had not read yet (it
+			// was slow); continue from the oldest one still held.
+			cursor = p.first
+		}
+		for {
+			// Re-checked on every iteration: fn runs with the lock released,
+			// and a fast producer can drop past the cursor meanwhile.
+			if cursor < p.first {
+				cursor = p.first
+			}
+			if cursor >= p.first+int64(len(p.buf)) {
+				break
+			}
+			ev := p.buf[cursor-p.first]
 			cursor++
 			p.mu.Unlock()
 			if err := fn(ev); err != nil {
@@ -98,7 +168,7 @@ func (p *managedProc) stream(fn func(ProcEvent) error) error {
 			}
 			p.mu.Lock()
 		}
-		if p.done && cursor >= len(p.buf) {
+		if p.done && cursor >= p.first+int64(len(p.buf)) {
 			p.mu.Unlock()
 			return nil
 		}
@@ -170,6 +240,8 @@ func (m *ProcManager) Start(cfg ProcStartConfig) (uint32, error) {
 		m.register(mp)
 		go func() {
 			pumpReader(mp, ptmx, "pty") // returns on master EOF (process gone)
+			// The master fd is not closed by Wait: every PTY session leaked one.
+			_ = ptmx.Close()
 			mp.append(ProcEvent{Type: "end", ExitCode: waitExit(cmd)})
 		}()
 		return mp.info.PID, nil
@@ -211,6 +283,19 @@ func (m *ProcManager) Start(cfg ProcStartConfig) (uint32, error) {
 }
 
 func (m *ProcManager) register(mp *managedProc) {
+	// Once the process has exited, its entry stays readable for a while (a late
+	// subscriber replays the buffered output), then goes: the table used to
+	// grow for the life of the toolbox. Scheduled on exit, not on registration:
+	// a long-running process must stay addressable.
+	mp.onExit = func() {
+		time.AfterFunc(procRetention, func() {
+			m.mu.Lock()
+			if cur, ok := m.procs[mp.info.PID]; ok && cur == mp {
+				delete(m.procs, mp.info.PID)
+			}
+			m.mu.Unlock()
+		})
+	}
 	m.mu.Lock()
 	m.procs[mp.info.PID] = mp
 	m.mu.Unlock()
@@ -243,7 +328,7 @@ func (m *ProcManager) List() []ProcInfo {
 // Stream replays and follows a process's output. Returns false if unknown.
 // The first event delivered is a synthetic "start" so re-attaching clients see
 // the pid.
-func (m *ProcManager) Stream(pid uint32, fn func(ProcEvent) error) (bool, error) {
+func (m *ProcManager) Stream(ctx context.Context, pid uint32, fn func(ProcEvent) error) (bool, error) {
 	mp, ok := m.get(pid)
 	if !ok {
 		return false, nil
@@ -251,7 +336,25 @@ func (m *ProcManager) Stream(pid uint32, fn func(ProcEvent) error) (bool, error)
 	if err := fn(ProcEvent{Type: "start", PID: pid}); err != nil {
 		return true, err
 	}
-	return true, mp.stream(fn)
+	return true, mp.stream(ctx, fn)
+}
+
+// StopAll terminates every managed process, for shutdown.
+func (m *ProcManager) StopAll() {
+	m.mu.Lock()
+	procs := make([]*managedProc, 0, len(m.procs))
+	for _, mp := range m.procs {
+		procs = append(procs, mp)
+	}
+	m.mu.Unlock()
+	for _, mp := range procs {
+		if mp.proc != nil {
+			_ = mp.proc.Kill()
+		}
+		if mp.ptmx != nil {
+			_ = mp.ptmx.Close()
+		}
+	}
 }
 
 // SendInput writes to a process's stdin (or PTY master when isPTY).
@@ -312,13 +415,15 @@ func pumpReader(mp *managedProc, r io.Reader, kind string) {
 
 // mergeEnv overlays the caller-supplied envs on top of the toolbox environment.
 func mergeEnv(extra map[string]string) []string {
-	env := make([]string, 0, len(extra))
+	// Three layers: the agent's environment, then the caller's variables (PATH
+	// and TERM are the caller's to set), then the sandbox-owned ones — proxy,
+	// credential sentinels, CA — which stay on top: `envs: {"HTTP_PROXY": ""}`
+	// must not take a child out from behind the egress proxy.
+	caller := make([]string, 0, len(extra))
 	for k, v := range extra {
-		env = append(env, k+"="+v)
+		caller = append(caller, k+"="+v)
 	}
-	// mergeEnvList puts the caller's envs on top of the sandbox environment
-	// (egress proxy variables included) without duplicating keys.
-	return mergeEnvList(ChildEnv(), env)
+	return ChildEnvWith(caller)
 }
 
 // waitExit waits for a command and returns its exit code (-1 on signal/error).

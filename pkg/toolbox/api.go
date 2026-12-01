@@ -5,6 +5,7 @@ package toolbox
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,7 +121,7 @@ func (s *Server) watchManager() *WatchManager {
 
 // codeInterpreter returns the lazily-initialized kernel manager.
 func (s *Server) codeInterpreter() *KernelManager {
-	s.kernelsOnce.Do(func() { s.kernels = NewKernelManager("python3") })
+	s.kernelsOnce.Do(func() { s.kernels = NewKernelManager(nativePython()) })
 	return s.kernels
 }
 
@@ -265,9 +266,14 @@ func NewServer(addr, token string) *Server {
 // authMiddleware validates the Bearer token (pass-through when token is empty).
 func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.token != "" && r.Header.Get("Authorization") != "Bearer "+s.token {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
+		if s.token != "" {
+			// Constant time: a byte-by-byte comparison of a bearer token is a
+			// timing oracle, however impractical over a network.
+			presented := r.Header.Get("Authorization")
+			if subtle.ConstantTimeCompare([]byte(presented), []byte("Bearer "+s.token)) != 1 {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		next(w, r)
 	}
@@ -353,24 +359,55 @@ func (s *Server) Handler() http.Handler {
 }
 
 // Start starts the server on a TCP listener.
+//
+// No WriteTimeout: /process, /stream, /procmgr/stream, the code interpreter, an
+// MCP SSE session and everything under /proxy/ can legitimately run for longer
+// than any fixed deadline, and net/http would cut the connection mid-stream.
+// ReadHeaderTimeout still bounds a client that opens a connection and stalls.
 func (s *Server) Start() error {
 	mux := s.Handler()
 
-	s.server = &http.Server{
+	srv := &http.Server{
 		Addr:              s.addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
 	}
+	s.mu.Lock()
+	s.server = srv
+	s.mu.Unlock()
 
-	return s.server.ListenAndServe()
+	return srv.ListenAndServe()
 }
 
-// Stop shuts down the server and cancels the internal context (stopping cleanup goroutines).
+// Stop shuts down the server, cancels the internal context (stopping cleanup
+// goroutines), and tears down the subsystems that hold OS resources: PTY
+// sessions (and their children), managed processes, directory watchers and
+// Python kernels.
 func (s *Server) Stop(ctx context.Context) error {
 	s.cancel()
-	return s.server.Shutdown(ctx)
+
+	s.mu.RLock()
+	srv := s.server
+	s.mu.RUnlock()
+	var err error
+	if srv != nil {
+		err = srv.Shutdown(ctx)
+	}
+
+	if s.ptyHandler != nil {
+		s.ptyHandler.manager.CloseAllSessions()
+	}
+	if s.procs != nil {
+		s.procs.StopAll()
+	}
+	if s.watchers != nil {
+		s.watchers.CloseAll()
+	}
+	if s.kernels != nil {
+		s.kernels.CloseAll()
+	}
+	return err
 }
 
 func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
@@ -449,7 +486,9 @@ func (s *Server) processHandler(w http.ResponseWriter, r *http.Request) {
 		timeout = req.Timeout
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	// r.Context() so a disconnect cancels the command; the timeout bounds a
+	// client that stays connected.
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
 
 	result, err := s.executor.Execute(ctx, req.Language, req.Code)
@@ -461,7 +500,9 @@ func (s *Server) processHandler(w http.ResponseWriter, r *http.Request) {
 				Stderr:   fmt.Sprintf("Command timed out after %d seconds", timeout),
 			}
 		} else {
-			http.Error(w, fmt.Sprintf("Execution error: %v", err), http.StatusInternalServerError)
+			// A denied request is a 403, not a 500: the executor already says
+			// which one it is.
+			writeError(w, err)
 			return
 		}
 	}
@@ -482,6 +523,20 @@ func (s *Server) statusHandler(w http.ResponseWriter, r *http.Request) {
 		"uptime":   uptime.String(),
 		"executor": s.executor.Stats(),
 	})
+}
+
+// writeSSEFrame writes one SSE event. Every line of the data is prefixed with
+// "data: ": a chunk from the executor is up to 4 KiB and usually contains many
+// newlines, and an unprefixed continuation line ends the event and is lost.
+func writeSSEFrame(w io.Writer, event, data string) {
+	if event != "" {
+		fmt.Fprintf(w, "event: %s\n", event)
+	}
+	data = strings.TrimSuffix(data, "\n")
+	for _, line := range strings.Split(data, "\n") {
+		fmt.Fprintf(w, "data: %s\n", line)
+	}
+	fmt.Fprint(w, "\n")
 }
 
 // streamHandler handles SSE streaming execution (supports both GET query params and POST JSON body).
@@ -533,20 +588,22 @@ func (s *Server) streamHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	// r.Context(): a disconnected client cancels the command instead of letting
+	// it run to its timeout with nobody reading.
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
 
 	// Execute with streaming output
 	result, err := s.executor.ExecuteStream(ctx, language, code, func(event string, data string) {
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data)
+		writeSSEFrame(w, event, data)
 		flusher.Flush()
 	})
 
 	// Send the final result event
 	if err != nil {
-		fmt.Fprintf(w, "event: error\ndata: %s\n\n", err.Error())
+		writeSSEFrame(w, "error", err.Error())
 	} else {
-		fmt.Fprintf(w, "event: exit\ndata: %d\n\n", result.ExitCode)
+		writeSSEFrame(w, "exit", fmt.Sprint(result.ExitCode))
 	}
 	flusher.Flush()
 }
@@ -741,7 +798,9 @@ func (s *Server) filesInfoHandler(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, ErrAccessDenied) {
 			writeError(w, err)
-		} else if strings.Contains(err.Error(), "no such file") {
+		} else if errors.Is(err, os.ErrNotExist) ||
+			(err != nil && strings.Contains(err.Error(), "no such file")) {
+			// errors.Is first: Windows does not spell ENOENT "no such file".
 			http.Error(w, fmt.Sprintf("File not found: '%s'", path), http.StatusNotFound)
 		} else {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1006,6 +1065,11 @@ func (s *Server) filesUploadHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("failed to parse multipart form: %v", err), http.StatusBadRequest)
 		return
 	}
+	if r.MultipartForm != nil {
+		// Files over the in-memory threshold are spooled to /tmp; without this
+		// every large upload left its temp file behind.
+		defer r.MultipartForm.RemoveAll() //nolint:errcheck
+	}
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
@@ -1019,7 +1083,13 @@ func (s *Server) filesUploadHandler(w http.ResponseWriter, r *http.Request) {
 	// destination file. filepath.Base strips any directory components from
 	// header.Filename, blocking "../../etc/passwd"-style traversal attacks.
 	destPath := path
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
+	// Stat the *resolved* path: a relative request resolved against the
+	// executor's work dir, not the process's.
+	statPath := path
+	if resolved, err := s.executor.resolveSafePath(path, false); err == nil {
+		statPath = resolved
+	}
+	if info, err := os.Stat(statPath); err == nil && info.IsDir() {
 		destPath = filepath.Join(path, filepath.Base(header.Filename))
 	}
 
@@ -1083,6 +1153,9 @@ func (s *Server) filesBulkUploadHandler(w http.ResponseWriter, r *http.Request) 
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
 		http.Error(w, fmt.Sprintf("failed to parse multipart form: %v", err), http.StatusBadRequest)
 		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll() //nolint:errcheck
 	}
 
 	results := make([]map[string]any, 0)

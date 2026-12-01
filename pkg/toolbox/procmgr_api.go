@@ -15,9 +15,12 @@ package toolbox
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/sandrpod/sandrpod/pkg/permission"
 )
 
 func (s *Server) procStartHandler(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +44,22 @@ func (s *Server) procStartHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.gateExec(w, strings.TrimSpace(req.Cmd+" "+strings.Join(req.Args, " "))) {
 		return
+	}
+	// An interactive terminal is a different grant from running one command:
+	// E2B's pty.create reaches this handler, and without the consent check it
+	// skipped the dialog /pty/create shows.
+	if req.PTY {
+		if mgr := s.executor.PermissionManager(); mgr != nil {
+			name := r.URL.Query().Get("sandbox")
+			if name == "" {
+				name, _ = os.Hostname()
+			}
+			dec := mgr.CheckPTY(r.Context(), name, sessionFromContext(r.Context()))
+			if dec.Action == permission.ActionDeny {
+				http.Error(w, dec.Reason, http.StatusForbidden)
+				return
+			}
+		}
 	}
 	pid, err := s.procManager().Start(ProcStartConfig{
 		Cmd: req.Cmd, Args: req.Args, Envs: req.Envs, Cwd: req.Cwd,
@@ -70,7 +89,7 @@ func (s *Server) procStreamHandler(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	enc := json.NewEncoder(w)
-	found, streamErr := s.procManager().Stream(uint32(pid), func(ev ProcEvent) error {
+	found, streamErr := s.procManager().Stream(r.Context(), uint32(pid), func(ev ProcEvent) error {
 		if err := enc.Encode(ev); err != nil {
 			return err
 		}

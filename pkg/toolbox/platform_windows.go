@@ -104,7 +104,10 @@ func signalProcess(proc *os.Process, sig syscall.Signal) {
 	if proc == nil {
 		return
 	}
-	_ = proc.Signal(sig)
+	// Windows has no signals: Process.Signal accepts only os.Kill and answers
+	// "not supported by windows" for SIGTERM/SIGKILL, which made every close
+	// path a silent no-op. Both intents mean "stop it".
+	_ = proc.Kill()
 }
 
 // toNativePath converts forward slashes to backslashes for Windows paths.

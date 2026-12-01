@@ -274,6 +274,11 @@ func (m *KernelManager) get(contextID string) (*kernel, error) {
 		return k, nil
 	}
 	cmd := exec.Command(m.python, "-c", pyDriver)
+	// The context's cwd is part of what the caller asked for: a notebook cell
+	// that opens "data.csv" means the directory E2B reported for the context.
+	if ci, ok := m.contexts[contextID]; ok && ci.Cwd != "" {
+		cmd.Dir = ci.Cwd
+	}
 	// Force matplotlib's non-interactive Agg backend so plt.show() is a no-op
 	// headless and figures stay in memory for us to capture as PNG.
 	cmd.Env = append(ChildEnv(), "MPLBACKEND=Agg")
@@ -307,10 +312,15 @@ func (m *KernelManager) Execute(contextID, code string) (CodeResult, error) {
 
 	req, _ := json.Marshal(map[string]string{"code": base64.StdEncoding.EncodeToString([]byte(code))})
 	if _, err := k.stdin.Write(append(req, '\n')); err != nil {
+		// The kernel is gone (sys.exit, os._exit, OOM). Dropping it makes the
+		// next Execute start a fresh one; keeping it made every later call on
+		// this context fail forever.
+		m.discard(contextID, k)
 		return CodeResult{}, fmt.Errorf("write to kernel: %w", err)
 	}
 	line, err := k.stdout.ReadBytes('\n')
 	if err != nil {
+		m.discard(contextID, k)
 		return CodeResult{}, fmt.Errorf("read from kernel: %w", err)
 	}
 	var res CodeResult
@@ -318,6 +328,20 @@ func (m *KernelManager) Execute(contextID, code string) (CodeResult, error) {
 		return CodeResult{}, fmt.Errorf("decode kernel result: %w", err)
 	}
 	return res, nil
+}
+
+// discard removes a dead kernel from the table and reaps its process.
+func (m *KernelManager) discard(contextID string, k *kernel) {
+	m.mu.Lock()
+	if cur, ok := m.kernels[contextID]; ok && cur == k {
+		delete(m.kernels, contextID)
+	}
+	m.mu.Unlock()
+	_ = k.stdin.Close()
+	if k.cmd.Process != nil {
+		_ = k.cmd.Process.Kill()
+	}
+	_ = k.cmd.Wait()
 }
 
 // Close tears down a context's kernel and unregisters it (idempotent).

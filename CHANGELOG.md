@@ -8,7 +8,63 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+### Security
+
+- **Toolbox: three gate bypasses and a case-sensitive blacklist.** From a
+  review of `pkg/toolbox`:
+
+  - The read/write blacklist compared paths case-sensitively, so on Windows
+    (`c:\windows\system32\config\SAM`, `.SSH`) and macOS (`/ETC/...`) the
+    protected system paths could be read or written.
+  - `POST /watch/create` never went through the permission gate: a caller could
+    recursively watch a hard-locked directory (`~/.ssh`) with no prompt and no
+    audit row. It is now authorized as a read of the directory.
+  - `POST /procmgr/start` with `pty:true` — what E2B's `pty.create` reaches —
+    only ran the command deny-list, skipping the interactive-shell consent that
+    `/pty/create` asks for. It asks now.
+  - A caller's `envs` could unset the sandbox's own environment
+    (`HTTP_PROXY=""`), taking a child out from behind the egress proxy. The
+    sandbox-owned variables win — but only those: `PATH`, `TERM` and the rest
+    of the caller's variables apply as before.
+
 ### Fixed
+
+- **Toolbox: leaks and stalls in the process, PTY, kernel and HTTP layers.**
+  From the same review:
+
+  - `/procmgr/stream` parked its handler goroutine in `cond.Wait()` with no
+    context: a disconnected client leaked it for the life of the process. The
+    stream watches the request context now; PTY masters are closed when their
+    process ends (one fd per session leaked); the output buffer is capped (8 MiB
+    / 4096 events, dropping the oldest); and exited processes leave the table
+    after ten minutes instead of never.
+  - The toolbox's `http.Server` had `WriteTimeout: 60s`, which cut every long
+    `/process`, SSE, `/procmgr/stream`, code-interpreter and MCP stream at a
+    minute. It is gone; `Stop` no longer races the goroutine that calls `Start`
+    (and no longer panics when a signal arrives before it), and it closes PTY
+    sessions, managed processes, watchers and kernels.
+  - A Python kernel that exits (`sys.exit`, OOM) stayed in the table, so every
+    later execution on that context failed forever; it is evicted and reaped,
+    the context's `cwd` is honoured, and the interpreter name is the
+    platform's (`python` on Windows).
+  - SSE frames with multi-line output were malformed (only the first line had
+    `data:`), `/process` and `/stream` ignored the request context, and a
+    denied execution answered 500 instead of 403.
+  - Windows: `signalProcess` called `Process.Signal`, which Windows rejects;
+    it kills.
+  - Uploads left their multipart temp files behind, and a relative upload path
+    was tested with `os.Stat` against the process cwd instead of the work dir.
+  - An explicit `-mcp-config` was overwritten by the default path after the
+    home directory was moved onto the workspace volume.
+  - PTY sessions: closing one killed its child but never reaped it (a zombie
+    per session), the two I/O goroutines raced on `LastActivity`, and the
+    Telnet NAWS parser read the height from the IAC bytes (so it "resized" to
+    65535). Session manager: idle sessions were read without their lock and
+    killed without a wait; command exit codes are written under a lock.
+  - Minor: the toolbox auth token is compared in constant time; a missing file
+    answers 404 on Windows too; `files.replace` asks for read-write (it both
+    reads and writes); watcher buffers are bounded; `ExecuteStream` reports
+    pipe failures instead of panicking and runs in the executor's work dir.
 
 - **MCP bridge: restarts that hit the wrong process, unroutable long aliases,
   collisions the index alone knew about.** From a review of `pkg/mcpbridge` and

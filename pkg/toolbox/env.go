@@ -44,6 +44,22 @@ func ChildEnv() []string {
 	return mergeEnvList(os.Environ(), extra)
 }
 
+// ChildEnvExtra returns the sandbox-owned variables (egress proxy, credential
+// sentinels, CA) — the ones a caller must not override.
+func ChildEnvExtra() []string {
+	childEnvMu.RLock()
+	defer childEnvMu.RUnlock()
+	return append([]string(nil), childEnvExtra...)
+}
+
+// ChildEnvWith returns the environment for a sandboxed process with caller
+// variables applied on top of the agent's environment and the sandbox-owned
+// variables applied last. A caller may override PATH or TERM; it may not
+// override the proxy it is supposed to go through.
+func ChildEnvWith(caller []string) []string {
+	return mergeEnvList(mergeEnvList(os.Environ(), caller), ChildEnvExtra())
+}
+
 // mergeEnvList overlays extra on base, replacing any base entry with the same
 // key. It keeps the base order so the result is stable and diffable in a log.
 func mergeEnvList(base, extra []string) []string {

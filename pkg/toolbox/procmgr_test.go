@@ -4,6 +4,7 @@
 package toolbox
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,7 +23,7 @@ func collect(t *testing.T, m *ProcManager, pid uint32) (string, int32) {
 		done = make(chan struct{})
 	)
 	go func() {
-		_, _ = m.Stream(pid, func(ev ProcEvent) error {
+		_, _ = m.Stream(context.Background(), pid, func(ev ProcEvent) error {
 			mu.Lock()
 			defer mu.Unlock()
 			switch ev.Type {

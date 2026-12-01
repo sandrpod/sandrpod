@@ -184,12 +184,19 @@ func expandBlacklist(list []string) []string {
 	return result
 }
 
-// isBlacklisted reports whether clean (a normalized absolute path) matches any blacklist prefix.
-// Uses filepath.Separator so the prefix match works on both Unix ("/") and Windows ("\").
+// isBlacklisted reports whether clean (a normalized absolute path) matches any
+// blacklist prefix. Uses filepath.Separator so the prefix match works on both
+// Unix ("/") and Windows ("\").
+//
+// Case-folded: Windows (NTFS) and macOS (APFS by default) do not distinguish
+// case, so "c:\windows\system32\config\SAM" is the same file as the
+// blacklisted C:\Windows\... and used to be readable.
 func isBlacklisted(clean string, list []string) bool {
 	sep := string(filepath.Separator)
+	lower := strings.ToLower(clean)
 	for _, prefix := range list {
-		if clean == prefix || strings.HasPrefix(clean, prefix+sep) {
+		p := strings.ToLower(prefix)
+		if lower == p || strings.HasPrefix(lower, p+sep) {
 			return true
 		}
 	}
@@ -327,8 +334,13 @@ func (e *Executor) ExecuteStream(ctx context.Context, language, code string, cal
 		return nil, fmt.Errorf("unsupported language: %s", language)
 	}
 
-	// Set working directory and environment
-	cmd.Dir = defaultWorkDir()
+	// Set working directory and environment. The executor's own work dir wins
+	// over the process-global default so an embedded toolbox and its file API
+	// agree on what "here" means.
+	cmd.Dir = e.workDir
+	if cmd.Dir == "" {
+		cmd.Dir = defaultWorkDir()
+	}
 	// Inherit the parent process environment so PATH resolves python3, node, etc.
 	cmd.Env = ChildEnv()
 	// OS sandbox (bwrap / seatbelt) when the agent installed one. Applied here,
@@ -340,9 +352,16 @@ func (e *Executor) ExecuteStream(ctx context.Context, language, code string, cal
 	// Process group isolation (Unix only; no-op on Windows)
 	setSysProcAttr(cmd)
 
-	// Attach pipes for streaming output
-	stdoutPipe, _ := cmd.StdoutPipe()
-	stderrPipe, _ := cmd.StderrPipe()
+	// Attach pipes for streaming output. A failure here (fd exhaustion) used to
+	// be dropped and the nil pipe panicked the reader goroutine.
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stderr pipe: %w", err)
+	}
 
 	// Ensure a valid context (for timeout handling)
 	if ctx == nil {

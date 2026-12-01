@@ -93,6 +93,10 @@ type PtySession struct {
 	LastActivity time.Time
 	closed       atomic.Bool
 
+	// activity is LastActivity for the I/O goroutines (two writers; a plain
+	// time.Time write would race).
+	activity atomic.Int64
+
 	// Windows internals — not exported.
 	hpc         windows.Handle // PseudoConsole handle (HPCON)
 	procHandle  windows.Handle // child process handle
@@ -277,6 +281,19 @@ func (m *PtyManager) GetSession(id string) (*PtySession, bool) {
 
 // CloseSession closes the ConPTY (which causes the child to exit) and
 // releases all native resources. Idempotent — safe to call twice.
+// CloseAllSessions closes every PTY session, for shutdown.
+func (m *PtyManager) CloseAllSessions() {
+	m.mu.RLock()
+	ids := make([]string, 0, len(m.sessions))
+	for id := range m.sessions {
+		ids = append(ids, id)
+	}
+	m.mu.RUnlock()
+	for _, id := range ids {
+		_ = m.CloseSession(id)
+	}
+}
+
 func (m *PtyManager) CloseSession(id string) error {
 	m.mu.Lock()
 	session, ok := m.sessions[id]
@@ -382,6 +399,17 @@ func (h *PtyHandler) CreateSession(width, height int) (string, error) {
 	return session.ID, nil
 }
 
+// Touch marks the session active now.
+func (s *PtySession) Touch() { s.activity.Store(time.Now().UnixNano()) }
+
+// LastActive returns the last I/O time, falling back to the creation time.
+func (s *PtySession) LastActive() time.Time {
+	if n := s.activity.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return s.StartedAt
+}
+
 // HandleWebSocket proxies bytes between the WebSocket connection and the
 // ConPTY in both directions until either side closes. The protocol matches
 // pty_unix.go: binary frames are raw terminal bytes, and the IAC NAWS
@@ -392,7 +420,7 @@ func (h *PtyHandler) HandleWebSocket(conn *websocket.Conn, sessionID string) err
 		return fmt.Errorf("session not found")
 	}
 
-	session.LastActivity = time.Now()
+	session.Touch()
 
 	done := make(chan struct{})
 	closeOnce := sync.Once{}
@@ -405,7 +433,7 @@ func (h *PtyHandler) HandleWebSocket(conn *websocket.Conn, sessionID string) err
 		for {
 			n, err := session.outRead.Read(buf)
 			if n > 0 {
-				session.LastActivity = time.Now()
+				session.Touch()
 				if writeErr := conn.WriteMessage(websocket.BinaryMessage, buf[:n]); writeErr != nil {
 					fmt.Printf("WebSocket write error: %v\n", writeErr)
 					closeOnce.Do(func() { close(done) })
@@ -439,7 +467,7 @@ func (h *PtyHandler) HandleWebSocket(conn *websocket.Conn, sessionID string) err
 				return
 			}
 
-			session.LastActivity = time.Now()
+			session.Touch()
 
 			// A JSON control frame first: it is what a browser terminal
 			// sends, and writing it to the shell puts it on the prompt.
