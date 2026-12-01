@@ -10,6 +10,58 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ### Security
 
+- **Worker: a sandbox-level `NO_PROXY` disabled its egress proxy.** From a
+  review of `pkg/poder` and `cmd/poder`: the enforced proxy variables are
+  appended after the caller's env so duplicates lose, but `setupEgress` never
+  wrote `NO_PROXY`/`no_proxy` — a caller-supplied `NO_PROXY=*` survived and every
+  request skipped the proxy, which is also the credential-masking boundary.
+  Both are set empty now, last.
+
+### Fixed
+
+- **Worker: container leaks, data loss on retry, and truncated commands.** From
+  the same review:
+
+  - The in-memory pod registry was keyed by the generated pod ID while every
+    delete/start resolved the container and unregistered Docker's container ID,
+    so entries (and the PodInfo they hold) leaked for the life of the worker;
+    deletes now drop the entry by name as well. A five-second goroutine also
+    forced `RUNNING` (overwriting a crashed container's state) and wrote through
+    a pointer shared with every reader — the registry hands out copies now, and
+    the state comes from a live inspect.
+  - A retried create replaced a stopped/crashed container with `DeletePod`,
+    which removes the workspace volume: the user's `/workspace` was wiped by the
+    retry the name-based volume exists to survive. The replace path keeps it;
+    only an explicit delete removes data.
+  - `/execute` and `/process/session` wrapped the toolbox call in a hard
+    60-second client; an execution with a longer timeout was cut and answered
+    500. The caller's context (and the execution's own timeout) bounds it now,
+    and `/execute` bounds the body it buffers.
+  - `WaitUntilRunning` leaked a ticker per call; the egress sweep removed a
+    network while the containerised worker was still attached (Docker refuses,
+    and the error was dropped — the bridge held its subnet slot forever) and
+    never looked for networks whose sidecar was already gone. Both fixed.
+  - A pod whose `GetPod` failed between the wait and the response panicked the
+    handler (the error was dropped, the value dereferenced).
+  - The worker-key expiry check treated an unparseable timestamp as **valid**;
+    it is treated as expired now and the timestamp is parsed as RFC3339Nano. A
+    failed yamux session (`yamux.Server`) redialled with no backoff, and a
+    heartbeat answering 401/404 reset the failure counter silently; the worker
+    now logs the rejection and backs off.
+  - On a host without `/proc` the worker reported CPU/memory usage as `-1`,
+    which is a term in the placement score; it reports 0, and CPU is sampled
+    between heartbeats instead of averaging since boot.
+  - `Cleanup` matched a `sandrpod=true` label `CreatePod` never wrote (it does
+    now; pre-existing containers are matched by their sandbox-name label), and
+    `CreatePod` wrote into the caller's `req.Labels` map instead of a copy.
+  - Also: logs no longer slice network ids blindly (panic on a short id), the
+    upstream response head is bounded, a failed image pull is reported instead
+    of surfacing later as "No such image", `FindPodByName` filters labels in
+    Docker instead of listing every container, a PTY exec applies the requested
+    window size, and the PTY websocket dial honours the request context.
+
+### Security
+
 - **SQL placement checked only the first required capability, and an unlimited
   tenant page returned every tenant.** From a review of `pkg/sandpod`,
   `pkg/store`, `pkg/tunnel`:

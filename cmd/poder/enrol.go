@@ -47,7 +47,7 @@ func resolveWorkerToken(apiURL, presented, poderID string) string {
 		// Expiry is checked here rather than left to the server: a worker that
 		// knows its key is dead can say so in its own log, where the operator is
 		// looking, instead of reporting "bad handshake" forever.
-		if exp, err := time.Parse(time.RFC3339, key.ExpiresAt); err != nil || time.Now().Before(exp) {
+		if workerKeyValid(key) {
 			if presented != "" && strings.HasPrefix(presented, "jn_") {
 				log.Printf("worker key (expires %s) takes precedence over the join token on the command line", key.ExpiresAt)
 			} else {
@@ -202,3 +202,21 @@ func retryEnrolment(ctx context.Context, apiURL, poderID string) {
 // enrolRetryInterval is short enough to catch a flaky window and long enough not to
 // hammer a control plane that is down.
 const enrolRetryInterval = 2 * time.Minute
+
+// workerKeyValid reports whether a stored worker key may still be presented.
+//
+// The comparison used to be `err != nil || now.Before(exp)`, which treated an
+// unreadable timestamp as *valid* — the exact opposite of safe: a corrupted or
+// wrong-format key file was kept and presented forever. Unreadable is treated
+// as dead and re-enrolment is attempted; an empty expiry is a static token
+// recorded without one and does not expire here.
+func workerKeyValid(key workerKey) bool {
+	if key.ExpiresAt == "" {
+		return true
+	}
+	exp, err := time.Parse(time.RFC3339Nano, key.ExpiresAt)
+	if err != nil {
+		return false
+	}
+	return time.Now().Before(exp)
+}

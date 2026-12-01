@@ -242,7 +242,15 @@ func main() {
 			return
 		}
 
-		podInfo, _ = p.GetPod(ctx, podInfo.ID)
+		// The error was dropped here and the value dereferenced below: a pod the
+		// daemon no longer knows about (removed between the wait and the read)
+		// returned nil, and the handler panicked instead of answering.
+		refreshed, err := p.GetPod(ctx, podInfo.ID)
+		if err != nil || refreshed == nil {
+			http.Error(w, fmt.Sprintf("Failed to read sandbox state: %v", err), http.StatusInternalServerError)
+			return
+		}
+		podInfo = refreshed
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
@@ -326,7 +334,12 @@ func main() {
 					http.Error(w, fmt.Sprintf("Failed to wait for sandbox: %v", err), http.StatusInternalServerError)
 					return
 				}
-				pod, _ = p.GetPod(ctx, pod.ID)
+				refreshed, err := p.GetPod(ctx, pod.ID)
+				if err != nil || refreshed == nil {
+					http.Error(w, fmt.Sprintf("Failed to read sandbox state: %v", err), http.StatusInternalServerError)
+					return
+				}
+				pod = refreshed
 				w.Header().Set("Content-Type", "application/json")
 				json.NewEncoder(w).Encode(map[string]any{
 					"id":    pod.ID,
@@ -414,7 +427,10 @@ func main() {
 			return
 		}
 		toolboxURL := fmt.Sprintf("http://%s:8080/process", pod.IP)
-		body, err := io.ReadAll(r.Body)
+		// Bound the body: a code payload is large but not unbounded, and reading
+		// it all with no cap lets a caller exhaust this worker's memory before
+		// the toolbox ever sees the request.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPoderRequestBody))
 		if err != nil {
 			http.Error(w, "Failed to read request body", http.StatusBadRequest)
 			return
@@ -425,8 +441,11 @@ func main() {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
-		client := &http.Client{Timeout: 60 * time.Second}
-		resp, err := client.Do(req)
+		// No client-side deadline: the request carries the caller's context and
+		// the code's own timeout. A hard 60s here cut every longer execution
+		// (an install, a compile) at a minute and answered 500 even though the
+		// toolbox was still working.
+		resp, err := streamProxyClient.Do(req)
 		if err != nil {
 			log.Printf("Failed to call toolbox: %v", err)
 			http.Error(w, "Failed to execute code", http.StatusInternalServerError)
@@ -562,8 +581,9 @@ func main() {
 		for k, v := range r.Header {
 			req.Header[k] = v
 		}
-		client := &http.Client{Timeout: 60 * time.Second}
-		resp, err := client.Do(req)
+		// See /execute: the deadline belongs to the caller, not to a constant
+		// here. A long-running session command was cut at 60s with a 500.
+		resp, err := streamProxyClient.Do(req)
 		if err != nil {
 			log.Printf("Failed to call toolbox session: %v", err)
 			http.Error(w, "Failed to proxy request", http.StatusInternalServerError)
@@ -699,7 +719,9 @@ func main() {
 			CheckOrigin: func(r *http.Request) bool { return true },
 		}
 		toolboxWSURL := fmt.Sprintf("ws://%s:8080/pty/%s", pod.IP, sessionID)
-		toolboxConn, _, err := websocket.DefaultDialer.Dial(toolboxWSURL, nil)
+		// DialContext, so a client that goes away (or a shutdown) cancels the
+		// handshake instead of leaving it to the default (no) deadline.
+		toolboxConn, _, err := websocket.DefaultDialer.DialContext(r.Context(), toolboxWSURL, nil)
 		if err != nil {
 			log.Printf("Failed to connect to Toolbox WebSocket: %v", err)
 			http.Error(w, "Failed to connect to PTY session", http.StatusInternalServerError)
@@ -860,6 +882,14 @@ func connectTunnel(ctx context.Context, poderID string, mux http.Handler, p *pod
 		if err != nil {
 			log.Printf("yamux.Server failed: %v", err)
 			wsConn.Close()
+			// The dial succeeded but the session did not: without a pause the
+			// loop redials instantly, which is a busy loop against a control
+			// plane that answers but cannot start a session.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
 			continue
 		}
 
@@ -948,6 +978,17 @@ func heartbeatLoop(ctx context.Context, poderID string, p *poder.DockerPoder) {
 				continue
 			}
 			resp.Body.Close()
+			// A response is not a success. A revoked credential answers 401 and
+			// a deleted worker 404; both used to reset the failure counter and
+			// log nothing, so the node went silently unmonitored.
+			if resp.StatusCode >= 300 {
+				beatFailures++
+				if beatFailures == 1 || beatFailures%30 == 0 {
+					log.Printf("Heartbeat rejected (HTTP %d, %d in a row): this worker's credential is expired or revoked, "+
+						"or the worker was deleted from the platform", resp.StatusCode, beatFailures)
+				}
+				continue
+			}
 			if beatFailures > 0 {
 				log.Printf("Heartbeat recovered after %d failure(s)", beatFailures)
 				beatFailures = 0
@@ -1058,18 +1099,57 @@ func getHostUsage() (cpuUsage, memUsage float64) {
 	return getCPUUsage(), getMemoryUsage()
 }
 
+// cpuSample keeps the previous /proc/stat counters so a heartbeat reports the
+// utilisation *since the last one*. The single-sample ratio is the average
+// since boot, which on a worker up for a week never moves.
+var cpuSample struct {
+	mu          sync.Mutex
+	total, idle int64
+	valid       bool
+}
+
 func getCPUUsage() float64 {
+	total, idle, ok := readCPUTimes()
+	if !ok {
+		// 0, not -1: this number is a term in the placement score
+		// (… + cpu*0.2 + memory*0.2), and a negative one made a worker that
+		// simply lacks /proc look less loaded than an idle one.
+		return 0
+	}
+	cpuSample.mu.Lock()
+	defer cpuSample.mu.Unlock()
+	if !cpuSample.valid {
+		cpuSample.total, cpuSample.idle, cpuSample.valid = total, idle, true
+		return 0 // no interval yet
+	}
+	dTotal := total - cpuSample.total
+	dIdle := idle - cpuSample.idle
+	cpuSample.total, cpuSample.idle = total, idle
+	if dTotal <= 0 {
+		return 0
+	}
+	usage := float64(dTotal-dIdle) / float64(dTotal)
+	if usage < 0 {
+		return 0
+	}
+	if usage > 1 {
+		return 1
+	}
+	return usage
+}
+
+// readCPUTimes parses the aggregate "cpu" line of /proc/stat.
+func readCPUTimes() (total, idle int64, ok bool) {
 	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
-		return -1
+		return 0, 0, false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if strings.HasPrefix(line, "cpu ") {
 			fields := strings.Fields(line)
 			if len(fields) < 5 {
-				return -1
+				return 0, 0, false
 			}
-			var total, idle int64
 			for i := 1; i < len(fields); i++ {
 				v, _ := strconv.ParseInt(fields[i], 10, 64)
 				total += v
@@ -1077,19 +1157,16 @@ func getCPUUsage() float64 {
 					idle = v
 				}
 			}
-			if total == 0 {
-				return -1
-			}
-			return float64(total-idle) / float64(total)
+			return total, idle, total > 0
 		}
 	}
-	return -1
+	return 0, 0, false
 }
 
 func getMemoryUsage() float64 {
 	data, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
-		return -1
+		return 0 // see getCPUUsage: never a negative term in the score
 	}
 	var memTotal, memAvailable int64
 	for _, line := range strings.Split(string(data), "\n") {
@@ -1107,9 +1184,16 @@ func getMemoryUsage() float64 {
 		}
 	}
 	if memTotal == 0 {
-		return -1
+		return 0
 	}
-	return float64(memTotal-memAvailable) / float64(memTotal)
+	usage := float64(memTotal-memAvailable) / float64(memTotal)
+	if usage < 0 {
+		return 0
+	}
+	if usage > 1 {
+		return 1
+	}
+	return usage
 }
 
 // resolvePoderID returns a stable Poder ID across restarts.
@@ -1258,21 +1342,37 @@ func proxyUpgradeTo(w http.ResponseWriter, r *http.Request, targetURL string) {
 // follow it, and returns those bytes for the upgrade to stream. http.ReadResponse
 // wraps a 101's following bytes in a body reader, which loses the websocket
 // framing — the sandbox preview needs that framing untouched.
+// maxPoderRequestBody caps a request body the poder buffers in memory.
+const maxPoderRequestBody = 64 << 20
+
+// maxResponseHeadBytes bounds the upstream response head this proxy buffers.
+// An id could previously stream an endless "header" and grow the buffer until
+// the process died.
+const maxResponseHeadBytes = 64 << 10
+
 func readResponseHead(br *bufio.Reader) (head []byte, statusLine string, err error) {
 	var buf bytes.Buffer
-	first := true
 	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			return nil, "", err
+		// ReadSlice, not ReadString: ReadString allocates the whole line before
+		// returning, so a peer that never sends '\n' exhausts memory before any
+		// length check can run. ReadSlice returns ErrBufferFull on a long line
+		// and we stop once the accumulated head crosses the cap.
+		frag, rerr := br.ReadSlice('\n')
+		buf.Write(frag)
+		if buf.Len() > maxResponseHeadBytes {
+			return nil, "", fmt.Errorf("response head exceeds %d bytes", maxResponseHeadBytes)
 		}
-		if first {
-			statusLine = strings.TrimSpace(line)
-			first = false
+		if rerr == bufio.ErrBufferFull {
+			continue
 		}
-		buf.WriteString(line)
-		if line == "\r\n" || line == "\n" {
-			return buf.Bytes(), statusLine, nil
+		if rerr != nil {
+			return nil, "", rerr
+		}
+		if b := buf.Bytes(); bytes.HasSuffix(b, []byte("\r\n\r\n")) || bytes.HasSuffix(b, []byte("\n\n")) {
+			if i := bytes.IndexByte(b, '\n'); i >= 0 {
+				statusLine = strings.TrimSpace(string(b[:i]))
+			}
+			return b, statusLine, nil
 		}
 	}
 }

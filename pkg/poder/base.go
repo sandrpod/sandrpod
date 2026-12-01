@@ -49,7 +49,8 @@ func (p *BasePoder) ListPods(ctx context.Context) ([]*PodInfo, error) {
 
 	pods := make([]*PodInfo, 0, len(p.pods))
 	for _, pod := range p.pods {
-		pods = append(pods, pod)
+		cp := *pod
+		pods = append(pods, &cp)
 	}
 	return pods, nil
 }
@@ -65,12 +66,20 @@ func (p *BasePoder) UpdatePodState(podID string, state PodState) {
 }
 
 // GetPodByID retrieves a pod by ID (common implementation).
+//
+// Returns a copy: DockerPoder.GetPod writes the live state into the value it
+// gets back, and returning the registered object made that a write to storage
+// shared with ListPods and every concurrent request.
 func (p *BasePoder) GetPodByID(podID string) (*PodInfo, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	pod, ok := p.pods[podID]
-	return pod, ok
+	if !ok {
+		return nil, false
+	}
+	cp := *pod
+	return &cp, true
 }
 
 // GetPodByName retrieves a pod by name.
@@ -80,10 +89,30 @@ func (p *BasePoder) GetPodByName(name string) (*PodInfo, bool) {
 
 	for _, pod := range p.pods {
 		if pod.Name == name {
-			return pod, true
+			cp := *pod
+			return &cp, true
 		}
 	}
 	return nil, false
+}
+
+// UnregisterPodByName removes the registry entry for a sandbox name.
+//
+// The registry is keyed by the generated pod ID, but every lookup the control
+// plane performs (delete, start, stop) resolves the container and hands back
+// Docker's container ID. Deleting only by that ID left the registry entry —
+// and the PodInfo it holds — for the life of the process.
+func (p *BasePoder) UnregisterPodByName(name string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for id, pod := range p.pods {
+		if pod.Name == name {
+			delete(p.pods, id)
+			return nil
+		}
+	}
+	return fmt.Errorf("pod named %s not found", name)
 }
 
 // RegisterPod adds a pod to the internal map.

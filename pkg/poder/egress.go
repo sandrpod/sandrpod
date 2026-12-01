@@ -227,12 +227,7 @@ func (p *DockerPoder) setupEgress(ctx context.Context, podID string, policy *egr
 	}
 	proxyURL := fmt.Sprintf("http://sandbox:%s@%s:%d", token, host, egressHTTPPort)
 	socksURL := fmt.Sprintf("socks5://sandbox:%s@%s:%d", token, host, egressSOCKSPort)
-	env := []string{
-		"HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
-		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL,
-		"ALL_PROXY=" + socksURL, "all_proxy=" + socksURL,
-		"NODE_USE_ENV_PROXY=1",
-	}
+	env := egressEnv(proxyURL, socksURL)
 
 	allow, deny := compiled.Strings()
 	log.Printf("poder: egress for %s via %s (internal net %s) allow=%v deny=%v",
@@ -483,12 +478,61 @@ func (p *DockerPoder) sweepOrphanedEgress(ctx context.Context) {
 			log.Printf("poder: egress sweep: remove %s: %v", sidecar, err)
 			continue
 		}
-		_ = p.dockerClient.NetworkRemove(ctx, network)
+		// A containerised poder is attached to the network (that is how it
+		// reaches the toolbox); Docker refuses to remove a network in use, and
+		// the old code dropped that error — so the bridge held its subnet pool
+		// slot forever.
+		p.detachSelfFromNetwork(ctx, network)
+		if err := p.dockerClient.NetworkRemove(ctx, network); err != nil && !client.IsErrNotFound(err) {
+			log.Printf("poder: egress sweep: remove network %s: %v", shortID(network), err)
+		}
 		removed++
 	}
 	if removed > 0 {
 		log.Printf("poder: egress sweep: removed %d orphaned sidecar(s)", removed)
 	}
+
+	// Networks without a sidecar: the sidecar can be gone (removed by hand, a
+	// failed create) while its internal bridge remains. Scanning the sidecars
+	// alone never found these.
+	nets, err := p.dockerClient.NetworkList(ctx, network.ListOptions{
+		Filters: filters.NewArgs(filters.Arg("label", "sandrpod/egress=true")),
+	})
+	if err != nil {
+		log.Printf("poder: egress sweep: list networks: %v", err)
+		return
+	}
+	netsRemoved := 0
+	for _, n := range nets {
+		podID := n.Labels["sandrpod/sandbox-pod"]
+		if podID == "" {
+			continue
+		}
+		if _, err := p.dockerClient.ContainerInspect(ctx, podID); err == nil {
+			continue // the sandbox still exists; its network may be the only route
+		} else if !client.IsErrNotFound(err) {
+			continue
+		}
+		p.detachSelfFromNetwork(ctx, n.ID)
+		if err := p.dockerClient.NetworkRemove(ctx, n.ID); err != nil && !client.IsErrNotFound(err) {
+			log.Printf("poder: egress sweep: remove orphan network %s: %v", shortID(n.ID), err)
+			continue
+		}
+		netsRemoved++
+	}
+	if netsRemoved > 0 {
+		log.Printf("poder: egress sweep: removed %d orphaned network(s)", netsRemoved)
+	}
+}
+
+// shortID shortens an id for a log line. Slicing blind panicked on any id
+// shorter than the slice bound (a network name passed where an id was
+// expected, or a daemon that answers with a short id).
+func shortID(id string) string {
+	if len(id) <= 12 {
+		return id
+	}
+	return id[:12]
 }
 
 func (p *DockerPoder) takeEgress(podID string) *podEgress {
@@ -550,7 +594,7 @@ func (p *DockerPoder) attachSelfToNetwork(ctx context.Context, networkID string)
 		return fmt.Errorf("attach the poder container to the pod's egress network "+
 			"(without it the toolbox is unreachable): %w", err)
 	}
-	log.Printf("poder: joined pod egress network %s so the toolbox stays reachable", networkID[:12])
+	log.Printf("poder: joined pod egress network %s so the toolbox stays reachable", shortID(networkID))
 	return nil
 }
 
@@ -570,7 +614,7 @@ func (p *DockerPoder) detachSelfFromNetwork(ctx context.Context, networkID strin
 		if strings.Contains(msg, "is not connected to") || strings.Contains(msg, "not found") {
 			return
 		}
-		log.Printf("poder: leave pod egress network %s: %v", networkID[:12], err)
+		log.Printf("poder: leave pod egress network %s: %v", shortID(networkID), err)
 	}
 }
 
@@ -582,4 +626,21 @@ func egressToken() (string, error) {
 		return "", fmt.Errorf("generate egress token: %w", err)
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// egressEnv is the proxy wiring appended after the caller's env: on a duplicate
+// key the later entry wins, so these are the values the sandbox actually sees.
+//
+// NO_PROXY / no_proxy are deliberately included (and empty): without them a
+// caller-supplied NO_PROXY=* survives the merge and every request skips the
+// proxy. The proxy is also the credential-masking boundary, so a bypassed
+// connection is an unmasked one.
+func egressEnv(proxyURL, socksURL string) []string {
+	return []string{
+		"HTTP_PROXY=" + proxyURL, "http_proxy=" + proxyURL,
+		"HTTPS_PROXY=" + proxyURL, "https_proxy=" + proxyURL,
+		"ALL_PROXY=" + socksURL, "all_proxy=" + socksURL,
+		"NO_PROXY=", "no_proxy=",
+		"NODE_USE_ENV_PROXY=1",
+	}
 }

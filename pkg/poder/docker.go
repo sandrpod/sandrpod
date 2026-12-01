@@ -183,7 +183,12 @@ func (p *DockerPoder) CreatePod(ctx context.Context, req *CreatePodRequest) (pod
 			return info, nil
 		}
 		log.Printf("poder: replacing existing container %s for sandbox %s (retry of a create)", existing, req.Name)
-		if err := p.DeletePod(ctx, existing); err != nil {
+		// Keep the workspace volume. This is a retry of the same create — the
+		// name is derived from the sandbox precisely so a retried create
+		// reattaches the same data — and the full delete below would wipe the
+		// user's /workspace because the previous container happened to be
+		// stopped or crashed.
+		if err := p.deletePod(ctx, existing, false); err != nil {
 			log.Printf("poder: could not remove the previous container %s for %s: %v", existing, req.Name, err)
 		}
 	}
@@ -200,11 +205,16 @@ func (p *DockerPoder) CreatePod(ctx context.Context, req *CreatePodRequest) (pod
 		}
 	}
 
-	// Build container labels
-	labels := req.Labels
-	if labels == nil {
-		labels = make(map[string]string)
+	// Build container labels. Copy the caller's map: writing into it mutated the
+	// request object held by the caller (and by anything that logs it), and the
+	// create may run twice with the same request.
+	labels := make(map[string]string, len(req.Labels)+4)
+	for k, v := range req.Labels {
+		labels[k] = v
 	}
+	// The ownership marker Cleanup uses to remove this worker's containers. It
+	// was never written, so Cleanup matched nothing and removed nothing.
+	labels["sandrpod"] = "true"
 	labels["sandrpod/sandbox-name"] = req.Name
 	if runtimeName == "runsc" {
 		labels["sandrpod/runtime"] = "gvisor"
@@ -229,16 +239,29 @@ func (p *DockerPoder) CreatePod(ctx context.Context, req *CreatePodRequest) (pod
 		// stuck in PENDING for 20 minutes while the pode's goroutine sat in
 		// CreatePod. A big image over a slow link needs minutes, not forever.
 		pullCtx, cancel := context.WithTimeout(ctx, pullTimeout)
-		if rc, perr := p.dockerClient.ImagePull(pullCtx, imageName, pullOpts); perr == nil {
+		// The image is not present locally (inspect above failed). A failed pull
+		// used to be logged and swallowed, so ContainerCreate answered "No such
+		// image" and buried a registry 401, a wrong tag or a timeout. It is fatal
+		// unless the image turns out to be usable anyway (the inspect above can
+		// fail for a transient daemon reason).
+		imageUsable := func() bool {
+			_, _, ierr := p.dockerClient.ImageInspectWithRaw(ctx, imageName)
+			return ierr == nil
+		}
+		rc, perr := p.dockerClient.ImagePull(pullCtx, imageName, pullOpts)
+		if perr != nil {
+			cancel()
+			if !imageUsable() {
+				return nil, fmt.Errorf("pull image %q: %w", imageName, perr)
+			}
+			log.Printf("poder: pull image %q reported an error (%v), but the image is present; continuing", imageName, perr)
+		} else {
 			_, cerr := io.Copy(io.Discard, rc)
 			_ = rc.Close()
 			cancel()
-			if cerr != nil {
-				log.Printf("poder: pull image %q interrupted after %v (%v); continuing, it may exist locally", imageName, pullTimeout, cerr)
+			if cerr != nil && !imageUsable() {
+				return nil, fmt.Errorf("pull image %q (interrupted after %v): %w", imageName, pullTimeout, cerr)
 			}
-		} else {
-			cancel()
-			log.Printf("poder: pull image %q failed (continuing, may exist locally): %v", imageName, perr)
 		}
 	}
 
@@ -465,19 +488,25 @@ func (p *DockerPoder) CreatePod(ctx context.Context, req *CreatePodRequest) (pod
 
 	p.RegisterPod(pod)
 
-	// Wait for the container to reach Running state in the background
-	go func() {
-		time.Sleep(5 * time.Second)
-		p.UpdatePodState(podID, PodStateRunning)
-		pod.State = PodStateRunning
-	}()
-
+	// The state is not forced to RUNNING on a timer here: the container may
+	// have failed to start, and a goroutine that wrote the state five seconds
+	// later both lied about it and raced every reader (GetPod, the HTTP
+	// response being marshalled). GetPod reads the live state from Docker and
+	// records it in the registry; WaitUntilRunning polls that.
 	return pod, nil
 }
 
 // DeletePod stops and removes the container for the given pod, then releases
-// the pod's egress proxy and internal network (if it had them).
+// the pod's egress proxy and internal network (if it had them). This is the
+// explicit delete: the sandbox's workspace volume goes too.
 func (p *DockerPoder) DeletePod(ctx context.Context, podID string) error {
+	return p.deletePod(ctx, podID, true)
+}
+
+// deletePod is DeletePod with control over the workspace volume. A retried
+// create replaces the previous container and must keep the data; an explicit
+// delete removes it.
+func (p *DockerPoder) deletePod(ctx context.Context, podID string, removeVolume bool) error {
 	// Egress objects are named after the container's *name* (sp-<ts>-<rand>,
 	// assigned before the daemon handed back an ID), while the control plane
 	// deletes by container ID. Resolve the name before removal — afterwards there
@@ -516,8 +545,9 @@ func (p *DockerPoder) DeletePod(ctx context.Context, podID string) error {
 		p.removeSandboxNetwork(ctx, sandboxForNet)
 	}
 	// An explicit delete removes the data too: a kept volume with no sandbox is
-	// exactly the leak the cloud sweep exists to prevent, one layer down.
-	if wsVol != "" && wsVol != WorkspaceVolumeName("") {
+	// exactly the leak the cloud sweep exists to prevent, one layer down. A
+	// retried create keeps it (removeVolume == false).
+	if removeVolume && wsVol != "" && wsVol != WorkspaceVolumeName("") {
 		if err := p.dockerClient.VolumeRemove(ctx, wsVol, true); err != nil {
 			if !os.IsNotExist(err) {
 				log.Printf("poder: remove workspace volume %s: %v", wsVol, err)
@@ -526,7 +556,13 @@ func (p *DockerPoder) DeletePod(ctx context.Context, podID string) error {
 			log.Printf("poder: removed workspace volume %s", wsVol)
 		}
 	}
-	p.UnregisterPod(podID)
+	// The registry is keyed by the generated pod ID, but callers address the
+	// container by Docker's ID. Drop both spellings, or the entry (and the
+	// PodInfo it holds) survives every delete.
+	_ = p.UnregisterPod(podID)
+	if sandboxForNet != "" {
+		_ = p.UnregisterPodByName(sandboxForNet)
+	}
 	return nil
 }
 
@@ -1069,6 +1105,13 @@ func (p *DockerPoder) GetPod(ctx context.Context, podID string) (*PodInfo, error
 		pod.State = PodStateStopped
 	}
 
+	// Record the observed state for the registry (ListPods, DefaultWaitUntilRunning).
+	// The returned value is a copy, so this is the only way the transition
+	// reaches storage. Guarded by the registry lock inside UpdatePodState.
+	if ok {
+		p.UpdatePodState(podID, pod.State)
+	}
+
 	return pod, nil
 }
 
@@ -1097,7 +1140,14 @@ func (p *DockerPoder) ListRunningSandboxNames(ctx context.Context) ([]string, er
 
 // FindPodByName finds a pod by its sandbox name via a direct Docker container list query.
 func (p *DockerPoder) FindPodByName(ctx context.Context, sandboxName string) (*PodInfo, error) {
-	containers, err := p.dockerClient.ContainerList(ctx, container.ListOptions{All: true})
+	// Filter in Docker: this runs on every execute, stream and toolbox proxy
+	// request, and a full container list is O(all containers on the host).
+	containers, err := p.dockerClient.ContainerList(ctx, container.ListOptions{
+		All: true,
+		Filters: filters.NewArgs(
+			filters.Arg("label", "sandrpod/sandbox-name="+sandboxName),
+		),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to list containers: %w", err)
 	}
@@ -1236,6 +1286,18 @@ func (p *DockerPoder) ExecWithPty(ctx context.Context, podID string, width, heig
 	// Wait briefly for the exec process to initialize
 	time.Sleep(200 * time.Millisecond)
 
+	// Apply the requested window size. Without this the shell came up at the
+	// default 80x24 and the caller's width/height were silently ignored, so a
+	// full-screen TUI drew into the wrong grid.
+	if width > 0 && height > 0 {
+		if err := p.dockerClient.ContainerExecResize(ctx, execResp.ID, container.ResizeOptions{
+			Width:  uint(width),
+			Height: uint(height),
+		}); err != nil {
+			log.Printf("poder: resize pty exec %s: %v", execResp.ID, err)
+		}
+	}
+
 	return execResp.ID, nil
 }
 
@@ -1278,6 +1340,7 @@ func (p *DockerPoder) GetHealthStatus(ctx context.Context, podID string) (*Healt
 func (p *DockerPoder) WaitUntilRunning(ctx context.Context, podID string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
 
 	for {
 		if time.Now().After(deadline) {
@@ -1305,9 +1368,11 @@ func (p *DockerPoder) Cleanup(ctx context.Context) error {
 		return err
 	}
 
-	// Remove all containers tagged as SandrPod-managed
+	// Remove all containers tagged as SandrPod-managed. The sandbox-name label
+	// is checked too: containers created before the `sandrpod=true` marker was
+	// written (it never was, until this fix) still carry it.
 	for _, c := range containers {
-		if c.Labels["sandrpod"] == "true" {
+		if c.Labels["sandrpod"] == "true" || c.Labels["sandrpod/sandbox-name"] != "" {
 			_ = p.dockerClient.ContainerRemove(ctx, c.ID, container.RemoveOptions{Force: true})
 		}
 	}

@@ -32,3 +32,24 @@ func TestEgressCleanupTargets_EmptyFieldsFallBack(t *testing.T) {
 		t.Fatalf("got %q / %q", sidecar, network)
 	}
 }
+
+// The proxy variables are appended after the caller's env, so these entries are
+// what wins. NO_PROXY=* from the caller (or inherited) otherwise survives and
+// every request skips the proxy — and the credential masking it performs.
+func TestEgressEnv_ClearsNoProxy(t *testing.T) {
+	env := egressEnv("http://sandbox:tok@proxy:3128", "socks5://sandbox:tok@proxy:1080")
+	want := map[string]bool{"NO_PROXY=": false, "no_proxy=": false}
+	for _, kv := range env {
+		if _, ok := want[kv]; ok {
+			want[kv] = true
+		}
+	}
+	for kv, seen := range want {
+		if !seen {
+			t.Fatalf("%q missing from the enforced env: %v", kv, env)
+		}
+	}
+	if env[len(env)-1] != "NODE_USE_ENV_PROXY=1" {
+		t.Fatalf("proxy variables must be the last entries so they win: %v", env)
+	}
+}

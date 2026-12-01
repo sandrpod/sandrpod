@@ -2,6 +2,7 @@
 package poder
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 )
@@ -131,5 +132,35 @@ func TestCreatePodRequestRoundTrip(t *testing.T) {
 	}
 	if req.LogLevel != "debug" {
 		t.Errorf("LogLevel: got %q, want debug", req.LogLevel)
+	}
+}
+
+// The registry is keyed by the generated pod ID, but every caller resolves a
+// container and gets Docker's ID back. Lookups return copies (GetPod writes the
+// live state into the value) and deletes must drop the entry by either name.
+func TestBasePoder_RegistryCopiesAndNameUnregister(t *testing.T) {
+	b := NewBasePoder("p", "p", "r")
+	b.RegisterPod(&PodInfo{ID: "sp-1", Name: "my-box", State: PodStateStarting})
+
+	p, ok := b.GetPodByID("sp-1")
+	if !ok {
+		t.Fatal("GetPodByID: not found")
+	}
+	p.State = PodStateRunning // must not reach storage
+	if again, _ := b.GetPodByID("sp-1"); again.State != PodStateStarting {
+		t.Fatalf("the registered record was mutated through the returned pointer: %s", again.State)
+	}
+	if list, _ := b.ListPods(context.Background()); len(list) != 1 || list[0].State != PodStateStarting {
+		t.Fatalf("ListPods exposed the live record: %+v", list)
+	}
+
+	if err := b.UnregisterPod("deadbeef-container-id"); err == nil {
+		t.Fatal("unregistering an unknown id must fail")
+	}
+	if err := b.UnregisterPodByName("my-box"); err != nil {
+		t.Fatalf("UnregisterPodByName: %v", err)
+	}
+	if _, ok := b.GetPodByID("sp-1"); ok {
+		t.Fatal("the entry survived UnregisterPodByName")
 	}
 }
