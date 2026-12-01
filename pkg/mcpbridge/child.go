@@ -325,7 +325,10 @@ func (c *Child) Start(ctx context.Context) error {
 		// resources and implement only one of the two lists, so this is
 		// tolerated separately.
 		if tr, terr := t.ListResourceTemplates(hsCtx, mcp.ListResourceTemplatesRequest{}); terr == nil && tr != nil {
-			templates = tr.ResourceTemplates
+			// Templates go through the same allow/deny lists as concrete
+			// resources: a denied template used to stay readable through any
+			// expansion of it.
+			templates = filterResourceTemplates(tr.ResourceTemplates, c.Cfg.Sandrpod)
 		}
 	}
 
@@ -641,6 +644,15 @@ func (c *Child) recordRestartAttempt(maxPerMin int) bool {
 	return true
 }
 
+// restartState returns the restart counter and a copy of the sliding window,
+// under the lock: both are also read while a child is being replaced, and a
+// shared slice would race with recordRestartAttempt.
+func (c *Child) restartState() (int, []time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.restarts, append([]time.Time(nil), c.restartTimes...)
+}
+
 func toolKnown(tools []mcp.Tool, name string) bool {
 	for _, t := range tools {
 		if t.Name == name {
@@ -729,6 +741,36 @@ func filterResources(in []mcp.Resource, opts *SandrpodOpts) []mcp.Resource {
 			continue
 		}
 		out = append(out, r)
+	}
+	return out
+}
+
+// filterResourceTemplates applies the resource allow/deny lists to resource
+// templates. The template URI is what an operator names in the lists, so that
+// is what is compared; an expansion of a filtered-out template then no longer
+// matches anything in Child.ReadResource.
+func filterResourceTemplates(in []mcp.ResourceTemplate, opts *SandrpodOpts) []mcp.ResourceTemplate {
+	if opts == nil {
+		return in
+	}
+	allow := opts.ResourceAllowlist
+	deny := opts.ResourceDenylist
+	if len(allow) == 0 && len(deny) == 0 {
+		return in
+	}
+	out := make([]mcp.ResourceTemplate, 0, len(in))
+	for _, tpl := range in {
+		uri := ""
+		if tpl.URITemplate != nil {
+			uri = tpl.URITemplate.Raw()
+		}
+		if len(allow) > 0 && !slices.Contains(allow, uri) {
+			continue
+		}
+		if slices.Contains(deny, uri) {
+			continue
+		}
+		out = append(out, tpl)
 	}
 	return out
 }

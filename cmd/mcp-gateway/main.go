@@ -151,8 +151,14 @@ func main() {
 		_ = srv.Close()
 	}()
 	log.Printf("mcp-gateway: MCP Streamable-HTTP on %s/mcp (auth=%v, servers=%d)", addr, token != "", len(mgr.Snapshot()))
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("mcp-gateway: serve: %v", err)
+	serveErr := srv.Serve(ln)
+	// Stop the children before exiting. Without this the npx/uvx/sh -c
+	// subprocesses this gateway started outlive it as orphans.
+	if err := mgr.Shutdown(context.Background(), 5*time.Second); err != nil {
+		log.Printf("mcp-gateway: bridge shutdown: %v", err)
+	}
+	if serveErr != nil && serveErr != http.ErrServerClosed {
+		log.Fatalf("mcp-gateway: serve: %v", serveErr)
 	}
 }
 
@@ -187,11 +193,24 @@ func daemonize(stateDir string) error {
 		return err
 	}
 
+	// Wait is the only portable liveness signal. Signal(0) is not: on Unix an
+	// exited child stays a zombie until it is reaped, and kill(pid, 0) answers
+	// success for it; on Windows Process.Signal supports only Kill and would
+	// report a healthy child as failed.
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(readyPath); err == nil {
-			_ = cmd.Process.Release()
+			// The child detached into its own session owns itself from here;
+			// this process is about to exit and init will reap it.
 			return nil
+		}
+		select {
+		case err := <-exited:
+			return fmt.Errorf("server exited before becoming ready (%v; see %s)", err, logPath)
+		default:
 		}
 		time.Sleep(100 * time.Millisecond)
 	}

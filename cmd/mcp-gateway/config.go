@@ -68,7 +68,9 @@ func e2bEntryToServer(name string, e map[string]any) (mcpbridge.ServerConfig, bo
 	if isRepoKey(name) {
 		url, dir := repoURLAndDir(name)
 		q, qu := shellQuote(dir), shellQuote(url)
-		shell = fmt.Sprintf("[ -d %s ] || git clone --depth 1 %s %s; cd %s", q, qu, q, q)
+		// && rather than ;: a failed clone must stop before cd/install, instead
+		// of running the rest against a missing or half-populated directory.
+		shell = fmt.Sprintf("[ -d %s ] || git clone --depth 1 %s %s && cd %s", q, qu, q, q)
 		if install != "" {
 			shell += " && " + install
 		}

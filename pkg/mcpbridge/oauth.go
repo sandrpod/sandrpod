@@ -140,8 +140,18 @@ func (s *fileTokenStore) SaveToken(ctx context.Context, tok *transport.Token) er
 	return os.Rename(tmp, s.path)
 }
 
-// sanitizeFileName maps a server key to a safe filename component.
+// sanitizeFileName maps a server key to a safe filename component. When the
+// mapping changed anything, a short digest of the original name is appended:
+// "my/server" and "my_server" used to share one token file.
 func sanitizeFileName(name string) string {
+	safe := sanitizeFileNameRaw(name)
+	if safe == name {
+		return safe
+	}
+	return safe + "-" + shortHash(name)
+}
+
+func sanitizeFileNameRaw(name string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',

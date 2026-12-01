@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -89,7 +90,10 @@ type ChildManager struct {
 	// nil when OAuth is disabled.
 	oauth *oauthBroker
 
-	// supervisor goroutine bookkeeping
+	// supervisor goroutine bookkeeping. Guarded by lifecycleMu: Start sets
+	// these, Stop and Shutdown clear them, and the watcher goroutine reads the
+	// context — three goroutines, so plain fields are a data race.
+	lifecycleMu      sync.Mutex
 	supervisorCtx    context.Context
 	supervisorCancel context.CancelFunc
 	watcher          *fsnotify.Watcher
@@ -168,7 +172,9 @@ func (m *ChildManager) Start(ctx context.Context) error {
 					c.setFailedReason(reason)
 				}
 			}
+			m.lifecycleMu.Lock()
 			m.oauth = b
+			m.lifecycleMu.Unlock()
 		}
 	}
 
@@ -191,23 +197,28 @@ func (m *ChildManager) Start(ctx context.Context) error {
 
 	// Long-lived supervisor uses a derived context independent of the
 	// passed-in ctx so the caller can let ctx outlive a single request.
-	m.supervisorCtx, m.supervisorCancel = context.WithCancel(context.Background())
-	go m.supervisorLoop(m.supervisorCtx)
+	supCtx, supCancel := context.WithCancel(context.Background())
+	m.lifecycleMu.Lock()
+	m.supervisorCtx, m.supervisorCancel = supCtx, supCancel
+	m.lifecycleMu.Unlock()
+	go m.supervisorLoop(supCtx)
 
 	if m.opts.HotReload {
-		if err := m.startWatcherLocked(); err != nil {
+		if err := m.startWatcher(supCtx); err != nil {
 			m.opts.Logger.Printf("mcpbridge: fsnotify watcher failed: %v (hot-reload disabled)", err)
 		}
 	}
 	return nil
 }
 
-// Stop is the abrupt-termination path: cancels the supervisor, closes
-// the watcher, kills every child. In-flight tools/call invocations are
-// abandoned. Prefer Shutdown for graceful termination.
-func (m *ChildManager) Stop(ctx context.Context) error {
+// stopLifecycle cancels the supervisor and closes the watcher and the OAuth
+// callback listener. Safe to call twice; every field is cleared once closed.
+func (m *ChildManager) stopLifecycle() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	if m.supervisorCancel != nil {
 		m.supervisorCancel()
+		m.supervisorCancel = nil
 	}
 	if m.watcher != nil {
 		_ = m.watcher.Close()
@@ -215,7 +226,15 @@ func (m *ChildManager) Stop(ctx context.Context) error {
 	}
 	if m.oauth != nil {
 		m.oauth.close()
+		m.oauth = nil
 	}
+}
+
+// Stop is the abrupt-termination path: cancels the supervisor, closes
+// the watcher, kills every child. In-flight tools/call invocations are
+// abandoned. Prefer Shutdown for graceful termination.
+func (m *ChildManager) Stop(ctx context.Context) error {
+	m.stopLifecycle()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -240,14 +259,10 @@ func (m *ChildManager) Stop(ctx context.Context) error {
 // finish in time otherwise (but Stop() is still run regardless so the
 // caller can ignore the error and exit).
 func (m *ChildManager) Shutdown(ctx context.Context, drainTimeout time.Duration) error {
-	// Halt anything that might spawn or restart children during drain.
-	if m.supervisorCancel != nil {
-		m.supervisorCancel()
-	}
-	if m.watcher != nil {
-		_ = m.watcher.Close()
-		m.watcher = nil
-	}
+	// Halt anything that might spawn or restart children during drain. The
+	// OAuth listener is part of that: a callback arriving during shutdown used
+	// to restart a child through the broker.
+	m.stopLifecycle()
 
 	// Snapshot children under read lock so we can drain without
 	// blocking new ones (there shouldn't be any after the supervisor
@@ -408,8 +423,11 @@ func (m *ChildManager) spawnLocked(ctx context.Context, name string, sc ServerCo
 	}
 
 	child := newChild(name, sc)
-	if m.oauth != nil {
-		child.oauth = m.oauth
+	m.lifecycleMu.Lock()
+	oauth := m.oauth
+	m.lifecycleMu.Unlock()
+	if oauth != nil {
+		child.oauth = oauth
 	}
 	child.childEnv, child.wrapCommand = m.opts.ChildEnv, m.opts.WrapCommand
 	child.configHash = hashServerConfig(sc)
@@ -437,13 +455,14 @@ func (m *ChildManager) AggregatedTools() []mcp.Tool {
 	}
 	sort.Strings(names)
 
+	seen := map[string]bool{}
 	for _, name := range names {
 		c := m.children[name]
 		if c.State() != StateReady {
 			continue
 		}
 		for _, t := range c.Tools() {
-			fqName := fullyQualifiedName(c.Alias, t.Name)
+			fqName := qualifyName(seen, c.Alias, t.Name, c.Name)
 			cloned := t
 			cloned.Name = fqName
 			if cloned.Description != "" {
@@ -502,6 +521,7 @@ func (m *ChildManager) AggregatedPrompts() []mcp.Prompt {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]mcp.Prompt, 0)
+	seen := map[string]bool{}
 	for _, name := range m.sortedChildNamesLocked() {
 		c := m.children[name]
 		if c.State() != StateReady {
@@ -509,7 +529,7 @@ func (m *ChildManager) AggregatedPrompts() []mcp.Prompt {
 		}
 		for _, p := range c.Prompts() {
 			cloned := p
-			cloned.Name = fullyQualifiedName(c.Alias, p.Name)
+			cloned.Name = qualifyName(seen, c.Alias, p.Name, c.Name)
 			if cloned.Description != "" {
 				cloned.Description = "[" + c.Alias + "] " + cloned.Description
 			} else {
@@ -530,6 +550,7 @@ func (m *ChildManager) AggregatedResourceTemplates() []mcp.ResourceTemplate {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]mcp.ResourceTemplate, 0)
+	seen := map[string]bool{}
 	for _, name := range m.sortedChildNamesLocked() {
 		c := m.children[name]
 		if c.State() != StateReady {
@@ -539,7 +560,16 @@ func (m *ChildManager) AggregatedResourceTemplates() []mcp.ResourceTemplate {
 			if tpl.URITemplate == nil || tpl.URITemplate.Template == nil {
 				continue // malformed upstream entry; nothing to namespace
 			}
-			rewritten, err := uritemplate.New(fullyQualifiedURI(c.Alias, tpl.URITemplate.Raw()))
+			// A template is only advertised, never indexed, so a collision
+			// cannot be disambiguated by a suffix — the suffix would name a
+			// pattern no upstream declares. Two servers with the same alias and
+			// the same template URI offer the same thing; show it once.
+			base := fullyQualifiedURI(c.Alias, tpl.URITemplate.Raw())
+			if seen[base] {
+				continue
+			}
+			seen[base] = true
+			rewritten, err := uritemplate.New(base)
 			if err != nil {
 				// The alias only ever adds a literal path segment, so this
 				// means the upstream template was already invalid. Drop it
@@ -580,6 +610,7 @@ func (m *ChildManager) AggregatedResources() []mcp.Resource {
 	}
 	sort.Strings(names)
 
+	seen := map[string]bool{}
 	for _, name := range names {
 		c := m.children[name]
 		if c.State() != StateReady {
@@ -587,7 +618,7 @@ func (m *ChildManager) AggregatedResources() []mcp.Resource {
 		}
 		for _, r := range c.Resources() {
 			cloned := r
-			cloned.URI = fullyQualifiedURI(c.Alias, r.URI)
+			cloned.URI = qualifyURI(seen, c.Alias, r.URI, c.Name)
 			if cloned.Description != "" {
 				cloned.Description = "[" + c.Alias + "] " + cloned.Description
 			} else {
@@ -713,7 +744,7 @@ func (m *ChildManager) DispatchResource(ctx context.Context, fqURI string) (*mcp
 		if alias, original, split := splitQualifiedURI(fqURI); split {
 			for _, name := range m.sortedChildNamesLocked() {
 				ch := m.children[name]
-				if ch.State() != StateReady || ch.Alias != alias || len(ch.ResourceTemplates()) == 0 {
+				if ch.State() != StateReady || shortAlias(ch.Alias) != alias || len(ch.ResourceTemplates()) == 0 {
 					continue
 				}
 				entry, c, ok = uriEntry{childName: ch.Name, originalURI: original}, ch, true
@@ -842,33 +873,27 @@ func (m *ChildManager) rebuildIndexLocked() {
 		names = append(names, k)
 	}
 	sort.Strings(names)
+	// Conflict resolution: first writer (alphabetical) wins; later collisions
+	// get a deterministic per-child suffix. The advertised lists use the same
+	// helper, so what a client sees is what Dispatch can route.
+	seenTools := map[string]bool{}
+	seenURIs := map[string]bool{}
+	seenPrompts := map[string]bool{}
 	for _, name := range names {
 		c := m.children[name]
 		if c.State() != StateReady {
 			continue
 		}
 		for _, t := range c.Tools() {
-			fq := fullyQualifiedName(c.Alias, t.Name)
-			// Conflict resolution: first writer (alphabetical) wins;
-			// later collisions get a deterministic per-child suffix so
-			// they stay stable across restarts.
-			if _, exists := idx[fq]; exists {
-				fq = fq + "__from_" + c.Name
-			}
+			fq := qualifyName(seenTools, c.Alias, t.Name, c.Name)
 			idx[fq] = fqEntry{childName: c.Name, originalName: t.Name}
 		}
 		for _, r := range c.Resources() {
-			fq := fullyQualifiedURI(c.Alias, r.URI)
-			if _, exists := uris[fq]; exists {
-				fq = fq + "__from_" + c.Name
-			}
+			fq := qualifyURI(seenURIs, c.Alias, r.URI, c.Name)
 			uris[fq] = uriEntry{childName: c.Name, originalURI: r.URI}
 		}
 		for _, pr := range c.Prompts() {
-			fq := fullyQualifiedName(c.Alias, pr.Name)
-			if _, exists := prompts[fq]; exists {
-				fq = fq + "__from_" + c.Name
-			}
+			fq := qualifyName(seenPrompts, c.Alias, pr.Name, c.Name)
 			prompts[fq] = fqEntry{childName: c.Name, originalName: pr.Name}
 		}
 	}
@@ -946,13 +971,14 @@ func (m *ChildManager) recoverFailedChild(ctx context.Context, c *Child) {
 	if cur, ok := m.children[c.Name]; !ok || cur != c {
 		return // removed or replaced by a reload; nothing to recover
 	}
-	m.opts.Logger.Printf("mcpbridge: retrying failed %q (attempt %d)", c.Name, c.restarts+1)
+	restarts, restartTimes := c.restartState()
+	m.opts.Logger.Printf("mcpbridge: retrying failed %q (attempt %d)", c.Name, restarts+1)
 	delete(m.children, c.Name)
 	m.spawnLocked(ctx, c.Name, c.Cfg)
 	if next, ok := m.children[c.Name]; ok {
 		next.mu.Lock()
-		next.restarts = c.restarts + 1
-		next.restartTimes = c.restartTimes
+		next.restarts = restarts + 1
+		next.restartTimes = append([]time.Time(nil), restartTimes...)
 		next.mu.Unlock()
 	}
 	m.rebuildIndexLocked()
@@ -1008,9 +1034,10 @@ func (m *ChildManager) handleChildDeath(ctx context.Context, c *Child, cause err
 	// times out) will burn its entire per-minute restart budget in a
 	// fraction of a second. Backoff turns "thrash then give up" into
 	// "wait and try again with growing patience".
-	backoff := computeBackoff(c.restarts)
+	restarts, restartTimes := c.restartState()
+	backoff := computeBackoff(restarts)
 	if backoff > 0 {
-		m.opts.Logger.Printf("mcpbridge: %q died, waiting %s before restart attempt %d", c.Name, backoff, c.restarts+1)
+		m.opts.Logger.Printf("mcpbridge: %q died, waiting %s before restart attempt %d", c.Name, backoff, restarts+1)
 		select {
 		case <-time.After(backoff):
 		case <-ctx.Done():
@@ -1018,15 +1045,24 @@ func (m *ChildManager) handleChildDeath(ctx context.Context, c *Child, cause err
 		}
 	}
 
-	m.opts.Logger.Printf("mcpbridge: restarting %q (attempt %d)", c.Name, c.restarts+1)
+	// The wait is long enough for a Reload or DisableServer to have replaced or
+	// removed this child. Only replace the instance that actually died: spawning
+	// unconditionally here resurrected disabled servers and overwrote (without
+	// stopping) a fresh child started by a reload.
 	m.mu.Lock()
+	if cur, ok := m.children[c.Name]; !ok || cur != c {
+		m.mu.Unlock()
+		m.opts.Logger.Printf("mcpbridge: %q was replaced or removed while waiting to restart; not restarting it", c.Name)
+		return
+	}
+	m.opts.Logger.Printf("mcpbridge: restarting %q (attempt %d)", c.Name, restarts+1)
 	delete(m.children, c.Name)
 	m.spawnLocked(ctx, c.Name, c.Cfg)
 	// Preserve the restart count across the new Child instance.
 	if next, ok := m.children[c.Name]; ok {
 		next.mu.Lock()
-		next.restarts = c.restarts + 1
-		next.restartTimes = c.restartTimes
+		next.restarts = restarts + 1
+		next.restartTimes = append([]time.Time(nil), restartTimes...)
 		next.mu.Unlock()
 	}
 	m.rebuildIndexLocked()
@@ -1062,8 +1098,8 @@ func (m *ChildManager) rebuildIndexAfterChange() {
 	m.mu.Unlock()
 }
 
-// startWatcherLocked arms fsnotify on the config file's parent dir.
-// Caller holds m.mu.
+// startWatcher arms fsnotify on the config file's parent dir and hands the
+// supervisor context to the loop, so a shutdown unblocks it.
 //
 // We watch the DIR rather than the file so that:
 //   - atomic-replace saves (editor) don't lose the watcher on inode swap
@@ -1074,7 +1110,7 @@ func (m *ChildManager) rebuildIndexAfterChange() {
 // If the parent dir doesn't exist yet, we create it (0700) — this is
 // the canonical $HOME/.sandrpod dir that other sandrpod subsystems
 // also create on demand.
-func (m *ChildManager) startWatcherLocked() error {
+func (m *ChildManager) startWatcher(ctx context.Context) error {
 	dir := parentDir(m.opts.ConfigPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mkdir watch dir %s: %w", dir, err)
@@ -1087,13 +1123,15 @@ func (m *ChildManager) startWatcherLocked() error {
 		_ = w.Close()
 		return err
 	}
+	m.lifecycleMu.Lock()
 	m.watcher = w
-	go m.watchLoop(w)
+	m.lifecycleMu.Unlock()
+	go m.watchLoop(ctx, w)
 	return nil
 }
 
-func (m *ChildManager) watchLoop(w *fsnotify.Watcher) {
-	target := m.opts.ConfigPath
+func (m *ChildManager) watchLoop(ctx context.Context, w *fsnotify.Watcher) {
+	target := filepath.Clean(m.opts.ConfigPath)
 	// Coalesce bursts (atomic save = Rename+Create+Write) into one Reload.
 	debounce := time.NewTimer(time.Hour)
 	debounce.Stop()
@@ -1109,16 +1147,18 @@ func (m *ChildManager) watchLoop(w *fsnotify.Watcher) {
 			if !ok {
 				return
 			}
-			if ev.Name != target {
+			if filepath.Clean(ev.Name) != target {
 				continue
 			}
 			if ev.Op&interestingOps == 0 {
 				continue
 			}
 			debounce.Reset(250 * time.Millisecond)
+		case <-ctx.Done():
+			return
 		case <-debounce.C:
 			m.opts.Logger.Printf("mcpbridge: config changed, reloading")
-			if err := m.Reload(m.supervisorCtx); err != nil {
+			if err := m.Reload(ctx); err != nil {
 				m.opts.Logger.Printf("mcpbridge: reload failed: %v", err)
 			}
 		case err, ok := <-w.Errors:
@@ -1130,11 +1170,10 @@ func (m *ChildManager) watchLoop(w *fsnotify.Watcher) {
 	}
 }
 
+// parentDir is filepath.Dir: a hardcoded "/" found nothing in a Windows path
+// (%APPDATA%\sandrpod\mcp.json) and returned "" for a file at the root.
 func parentDir(p string) string {
-	if i := strings.LastIndex(p, "/"); i >= 0 {
-		return p[:i]
-	}
-	return "."
+	return filepath.Dir(filepath.Clean(p))
 }
 
 // hashServerConfig produces a stable digest of the per-server config used
@@ -1188,14 +1227,45 @@ func hashServerConfig(sc ServerConfig) string {
 
 const aliasMaxLen = 16
 
-// fullyQualifiedName builds alias__tool, truncating long aliases with a
-// content-hash suffix to disambiguate.
-func fullyQualifiedName(alias, tool string) string {
-	a := alias
-	if len(a) > aliasMaxLen {
-		a = a[:aliasMaxLen-7] + "_" + shortHash(alias)
+// shortAlias is the alias as it appears in a qualified name or URI: long
+// aliases are truncated with a content-hash suffix. Everything that writes or
+// reads a qualified name goes through it — the reverse lookup used to compare
+// against the untruncated alias, so every resource template of a server with a
+// long name was unroutable.
+func shortAlias(alias string) string {
+	if len(alias) <= aliasMaxLen {
+		return alias
 	}
-	return a + "__" + tool
+	return alias[:aliasMaxLen-7] + "_" + shortHash(alias)
+}
+
+// fullyQualifiedName builds alias__tool.
+func fullyQualifiedName(alias, tool string) string {
+	return shortAlias(alias) + "__" + tool
+}
+
+// qualifyName resolves the outward name for a child's tool or prompt,
+// disambiguating one an earlier child (alphabetically) already claimed with the
+// same stable per-child suffix the dispatch index uses. Both sides go through
+// it: the index alone used to disambiguate, so a client was shown the same name
+// twice and the second server was unreachable.
+func qualifyName(seen map[string]bool, alias, original, childName string) string {
+	fq := fullyQualifiedName(alias, original)
+	if seen[fq] {
+		fq = fq + "__from_" + childName
+	}
+	seen[fq] = true
+	return fq
+}
+
+// qualifyURI is qualifyName for bridged resource URIs.
+func qualifyURI(seen map[string]bool, alias, uri, childName string) string {
+	fq := fullyQualifiedURI(alias, uri)
+	if seen[fq] {
+		fq = fq + "__from_" + childName
+	}
+	seen[fq] = true
+	return fq
 }
 
 // fullyQualifiedURI namespaces a resource URI under the child's alias. Tool
@@ -1219,10 +1289,7 @@ func fullyQualifiedName(alias, tool string) string {
 // the URI. Wrapping keeps the original verbatim after the alias, so the
 // reverse is exact.
 func fullyQualifiedURI(alias, uri string) string {
-	a := alias
-	if len(a) > aliasMaxLen {
-		a = a[:aliasMaxLen-7] + "_" + shortHash(alias)
-	}
+	a := shortAlias(alias)
 	if scheme, rest, ok := strings.Cut(uri, "://"); ok && scheme != "sandrpod" {
 		return scheme + "://" + a + "/" + rest
 	}

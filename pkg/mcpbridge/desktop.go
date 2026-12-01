@@ -33,8 +33,13 @@ func DesktopAvailable() bool {
 	return true
 }
 
-func runX(cmdName string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+// runX runs one desktop helper with the caller's context: the tools can take a
+// while (a million wheel clicks), and cancelling a request has to stop them.
+func runX(parent context.Context, cmdName string, args ...string) (string, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cmdName, args...)
 	cmd.Env = os.Environ()
@@ -63,7 +68,7 @@ func DesktopTools() []server.ServerTool {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
 				path := fmt.Sprintf("/tmp/sandrpod-shot-%d.png", time.Now().UnixNano())
-				if _, err := runX("scrot", "-o", path); err != nil {
+				if _, err := runX(ctx, "scrot", "-o", path); err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
 				data, err := os.ReadFile(path)
@@ -86,8 +91,14 @@ func DesktopTools() []server.ServerTool {
 				if err := requireDisplay(); err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
-				x, _ := req.RequireFloat("x")
-				y, _ := req.RequireFloat("y")
+				x, err := req.RequireFloat("x")
+				if err != nil {
+					return mcp.NewToolResultError("x is required and must be a number"), nil
+				}
+				y, err := req.RequireFloat("y")
+				if err != nil {
+					return mcp.NewToolResultError("y is required and must be a number"), nil
+				}
 				// xdotool takes a button NUMBER, not a name: "click left" is a
 				// BadValue error at runtime, which surfaced only when the tool was
 				// actually exercised.
@@ -96,14 +107,14 @@ func DesktopTools() []server.ServerTool {
 					btn = "1"
 				}
 				args := []string{"mousemove", fmt.Sprintf("%d", int(x)), fmt.Sprintf("%d", int(y))}
-				if _, err := runX("xdotool", args...); err != nil {
+				if _, err := runX(ctx, "xdotool", args...); err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
 				clickArgs := []string{"click", btn}
 				if req.GetBool("double", false) {
 					clickArgs = []string{"click", "--repeat", "2", "--delay", "80", btn}
 				}
-				if _, err := runX("xdotool", clickArgs...); err != nil {
+				if _, err := runX(ctx, "xdotool", clickArgs...); err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
 				return mcp.NewToolResultText(fmt.Sprintf("clicked button %s at %d,%d", btn, int(x), int(y))), nil
@@ -122,7 +133,9 @@ func DesktopTools() []server.ServerTool {
 				if err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
-				if _, err := runX("xdotool", "type", "--delay", "12", text); err != nil {
+				// -- ends option parsing: without it, "--help" or "-la" is
+				// read as a flag to xdotool and the keystroke is lost.
+				if _, err := runX(ctx, "xdotool", "type", "--delay", "12", "--", text); err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
 				return mcp.NewToolResultText("typed"), nil
@@ -141,7 +154,7 @@ func DesktopTools() []server.ServerTool {
 				if err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
-				if _, err := runX("xdotool", "key", keys); err != nil {
+				if _, err := runX(ctx, "xdotool", "key", "--", keys); err != nil {
 					return mcp.NewToolResultError(err.Error()), nil
 				}
 				return mcp.NewToolResultText("pressed " + keys), nil
@@ -159,12 +172,20 @@ func DesktopTools() []server.ServerTool {
 				}
 				dir := req.GetString("direction", "down")
 				clicks := int(req.GetFloat("clicks", 3))
+				// Each click is a process spawn: a caller-supplied count is a
+				// way to fork-bomb the host, so it is bounded.
+				if clicks < 1 {
+					clicks = 1
+				}
+				if clicks > 50 {
+					clicks = 50
+				}
 				btn := "5" // wheel down
 				if strings.EqualFold(dir, "up") {
 					btn = "4"
 				}
 				for i := 0; i < clicks; i++ {
-					if _, err := runX("xdotool", "click", btn); err != nil {
+					if _, err := runX(ctx, "xdotool", "click", btn); err != nil {
 						return mcp.NewToolResultError(err.Error()), nil
 					}
 				}

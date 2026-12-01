@@ -66,11 +66,14 @@ func SandboxTools(ops SandboxOps) []server.ServerTool {
 					return mcp.NewToolResultError("command is required"), nil
 				}
 				timeout := execDefaultTimeout
-				if s := req.GetFloat("timeout", 0); s > 0 {
-					timeout = time.Duration(s * float64(time.Second))
-				}
-				if timeout > execMaxTimeout {
-					timeout = execMaxTimeout
+				if secs := req.GetFloat("timeout", 0); secs > 0 {
+					// Clamp before converting: a huge float times 1e9 overflows
+					// time.Duration and wraps negative, which used to slip past
+					// the upper-bound check below.
+					if secs > execMaxTimeout.Seconds() {
+						secs = execMaxTimeout.Seconds()
+					}
+					timeout = time.Duration(secs * float64(time.Second))
 				}
 				code, stdout, stderr, err := ops.Exec(ctx, command, timeout)
 				if err != nil {
@@ -193,6 +196,11 @@ func SandboxTools(ops SandboxOps) []server.ServerTool {
 					text = strings.ReplaceAll(text, oldS, newS)
 				} else {
 					text = strings.Replace(text, oldS, newS, 1)
+				}
+				if len(text) > writeFileMax {
+					return mcp.NewToolResultError(fmt.Sprintf(
+						"the result would be %d bytes; the limit is %d — use write_file or a smaller replacement",
+						len(text), writeFileMax)), nil
 				}
 				if err := ops.WriteFile(ctx, path, []byte(text)); err != nil {
 					return fail(err)

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -61,8 +62,18 @@ func TestFileTokenStore_RoundTrip(t *testing.T) {
 }
 
 func TestSanitizeFileName(t *testing.T) {
-	if got := sanitizeFileName("github/owner repo:x"); got != "github_owner_repo_x" {
+	// An already-safe name keeps its file, so existing tokens keep working.
+	if got := sanitizeFileName("notion"); got != "notion" {
+		t.Errorf("sanitizeFileName(notion) = %q", got)
+	}
+	// A rewritten name carries a digest of the original: names that sanitize
+	// to the same string must not share one token file.
+	got := sanitizeFileName("github/owner repo:x")
+	if !strings.HasPrefix(got, "github_owner_repo_x-") {
 		t.Errorf("sanitizeFileName = %q", got)
+	}
+	if a, b := sanitizeFileName("my/server"), sanitizeFileName("my_server"); a == b {
+		t.Errorf("two distinct names share a token file: %q", a)
 	}
 }
 

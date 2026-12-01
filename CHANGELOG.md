@@ -8,6 +8,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+### Fixed
+
+- **MCP bridge: restarts that hit the wrong process, unroutable long aliases,
+  collisions the index alone knew about.** From a review of `pkg/mcpbridge` and
+  `cmd/mcp-gateway`:
+
+  - A child that died was respawned after a backoff without checking that it was
+    still the registered instance: a reload or `DisableServer` during the wait
+    was undone, and a freshly started child was dropped (without `Stop`) and
+    replaced by one built from the old config. The respawn now re-checks
+    ownership, and the restart counters are copied under the child's lock
+    instead of being shared.
+  - Servers whose alias is longer than 16 characters had every **resource
+    template** read fail: the outbound URI carries the shortened alias and the
+    reverse lookup compared it against the full one. One `shortAlias` is used on
+    both sides now.
+  - Two servers with the same alias and the same tool name were disambiguated in
+    the dispatch index only; the advertised list showed the same name twice, so
+    the second server could not be called. The index and the advertised
+    tools/prompts/resources/templates share one naming helper.
+  - `Shutdown` never closed the OAuth callback listener, so a callback arriving
+    during shutdown could restart a child; the lifecycle fields (supervisor
+    context, watcher, OAuth broker) are now behind a mutex instead of being
+    written and read across goroutines. `parentDir` used a hardcoded `/` —
+    Windows hot-reload never worked, and a config at the filesystem root failed
+    to create its watch dir.
+  - `cmd/mcp-gateway` exited without stopping its children (leaving `npx`/`uvx`
+    orphans). `daemonize` now learns about a child that died on startup through
+    `Wait()` — the first attempt used `Signal(0)`, which a zombie answers with
+    success on Unix and which Windows rejects outright — and a repo-key clone
+    chains with `&&` so a failed clone stops instead of `cd`-ing into nothing.
+  - Desktop tools: `xdotool type`/`key` now pass `--` (typing `--help` or `-la`
+    was read as flags), `desktop_scroll` is bounded to 50 steps and honours the
+    request context, and `desktop_click` refuses a call with no coordinates
+    instead of clicking (0,0).
+  - Resource templates bypassed `ResourceAllowlist`/`ResourceDenylist`; they are
+    filtered like concrete resources, so a denied template cannot be read
+    through an expansion.
+  - `exec` clamped its timeout after converting to `time.Duration`, so a huge
+    number overflowed negative and slipped past the cap; `edit_file` did not
+    check the size of the file it was about to write.
+  - OAuth token files for names that sanitise to the same string (`my/server`
+    vs `my_server`) shared one file; a rewritten name carries a digest now.
+    Names that were already safe keep their file, so existing tokens survive.
+
 ### Security
 
 - **The macOS consent dialog was an AppleScript injection.** `quoteAS` escaped
