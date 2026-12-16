@@ -5,6 +5,15 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.18
+
+One fix, for employee-PC and tray deployments: a consent dialog that timed out
+could return late.
+
+| Area | What changed |
+|---|---|
+| Consent prompts | The dialog's stdout is a pipe the prompter owns, and anything the dialog spawns inherits it. Killing the dialog on timeout left a grandchild holding the pipe open, so `Wait` blocked for its whole lifetime and the timeout never returned. The drain is now bounded to a second on every platform (zenity, kdialog, osascript, PowerShell), after which the timeout is reported as intended |
+
 ## 0.13.17
 
 Two redirect-handling fixes on the path from the control plane into a worker.

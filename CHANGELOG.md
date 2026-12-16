@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+## [0.13.18] - 2026-12-16
+
+### Fixed
+
+- **A timed-out consent dialog could hang on its output pipe.** The dialog's
+  stdout is a pipe the prompter owns, and anything the dialog spawned inherits
+  it. Killing the dialog left a grandchild holding the pipe open, so `Wait`
+  blocked for the grandchild's lifetime and the timeout never returned. The
+  drain is now bounded by `WaitDelay` (one second) on every platform's prompter
+  — zenity, kdialog, osascript and PowerShell — after which the context check
+  reports the timeout as intended.
+
 ## [0.13.17] - 2026-12-16
 
 ### Security
