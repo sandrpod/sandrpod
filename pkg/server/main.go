@@ -1914,6 +1914,14 @@ func NewWithContext(ctx context.Context, cfg Config, stores podpkg.Stores, tunne
 		// (old links, console URLs) or a display name within the caller's
 		// workspace; everything below this point uses the routing key.
 		parts := splitPath(path)
+		// Everything after {name} is spliced into a URL the worker routes again
+		// (toolbox/…, mcp/…, session/…). A decoded "." or ".." segment — "%2e%2e"
+		// arrives here as ".." — is cleaned by the worker's mux into a redirect
+		// to another sandbox's toolbox or a poder route, so refuse it outright.
+		if hasDotSegment(path) {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
 		name := parts[0]
 		action := ""
 		if len(parts) > 1 {

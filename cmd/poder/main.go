@@ -57,7 +57,13 @@ func env(key, defaultVal string) string {
 // (process event streams, PTY, background commands). It has no overall timeout —
 // cancellation rides on the request context, which the API server cancels when
 // it closes its side — so long-lived streams aren't cut off mid-flight.
-var streamProxyClient = &http.Client{}
+//
+// It never follows redirects: a sandbox controls the Location it answers with,
+// and following it would re-issue the request from the poder to another
+// sandbox or a poder-internal address. The 3xx is relayed as-is.
+var streamProxyClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // flushingCopy relays a streaming response body to w, flushing after every
 // chunk so events reach the client in real time (E2B's connect streams depend

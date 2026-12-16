@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -528,4 +529,35 @@ func TestPoderTunnel_StreamClientConcurrentWithClose(t *testing.T) {
 		go func() { defer wg.Done(); _ = tun.Close() }()
 	}
 	wg.Wait()
+}
+
+// Both tunnel clients must hand a 3xx back instead of following it: a worker's
+// mux answers a ".." path with a redirect, and a sandbox controls its own
+// Location header. Following either re-issues the request elsewhere.
+func TestPoderTunnel_DoesNotFollowRedirects(t *testing.T) {
+	var followed atomic.Bool
+	h := http.NewServeMux()
+	h.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	})
+	h.HandleFunc("/elsewhere", func(w http.ResponseWriter, r *http.Request) {
+		followed.Store(true)
+		w.WriteHeader(http.StatusOK)
+	})
+	tun, cleanup := newTunnelPair(t, "redir", h)
+	defer cleanup()
+
+	for name, c := range map[string]*http.Client{"Client": tun.Client, "StreamClient": tun.StreamClient()} {
+		resp, err := c.Get("http://poder/start")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Errorf("%s: status = %d, want 302 relayed as-is", name, resp.StatusCode)
+		}
+	}
+	if followed.Load() {
+		t.Fatal("a tunnel client followed the redirect")
+	}
 }

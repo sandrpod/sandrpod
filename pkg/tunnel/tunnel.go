@@ -130,6 +130,7 @@ func NewPoderTunnelFromConn(id string, conn io.ReadWriteCloser) (*PoderTunnel, e
 			},
 			MaxIdleConnsPerHost: 32,
 		},
+		CheckRedirect: noRedirect,
 		// No blanket timeout. This client routes every tunnel request — including a
 		// container create on a cold VM, which legitimately takes minutes to unpack
 		// an image and build its egress network. A 60-second cap here killed those
@@ -158,10 +159,19 @@ func NewPoderTunnelFromConn(id string, conn io.ReadWriteCloser) (*PoderTunnel, e
 			// does not leave this side holding dead ones.
 			IdleConnTimeout: 90 * time.Second,
 		},
-		Timeout: 0, // streaming: no overall deadline
+		CheckRedirect: noRedirect,
+		Timeout:       0, // streaming: no overall deadline
 	}
 	return t, nil
 }
+
+// noRedirect hands a 3xx back to the caller instead of following it. Both
+// tunnel clients proxy requests into a worker: following a redirect the
+// worker's mux (path cleaning) or a sandbox (a Location header it controls)
+// produced would re-issue the request — with the server's authority — to
+// another sandbox's toolbox or a poder-internal route. The caller relays the
+// 3xx to its own client unchanged.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // openStream opens one yamux stream, aborting early if ctx is cancelled.
 // session.Open() does not take a context, so it runs in a goroutine raced

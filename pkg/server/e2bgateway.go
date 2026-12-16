@@ -120,6 +120,13 @@ func (d e2bDeps) portProxy(w http.ResponseWriter, r *http.Request, sandbox strin
 			"with your API key, or pass Authorization: Bearer <key>.\n", sandbox, port)
 		return true
 	}
+	// The path is spliced behind proxy/<port>/ and routed again by the worker;
+	// a ".." segment would be cleaned into a redirect to the toolbox control
+	// plane on :8080 or to another sandbox, so refuse it.
+	if hasDotSegment(r.URL.Path) {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return true
+	}
 	subpath := "proxy/" + strconv.Itoa(port) + r.URL.Path
 	t, target, err := d.toolboxTarget(sandbox, subpath)
 	if err != nil {
