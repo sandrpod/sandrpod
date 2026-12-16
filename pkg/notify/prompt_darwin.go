@@ -96,6 +96,7 @@ func (p *MacPrompter) Ask(ctx context.Context, req permission.Request) (permissi
 	)
 
 	cmd := exec.CommandContext(ctx, "osascript", "-e", script)
+	boundDialogWait(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

@@ -109,6 +109,7 @@ Write-Output $result.ToString()
 		"-ExecutionPolicy", "Bypass",
 		"-Command", script,
 	)
+	boundDialogWait(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

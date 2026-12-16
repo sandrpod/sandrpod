@@ -99,6 +99,7 @@ func (p *LinuxPrompter) askZenity(ctx context.Context, bin string, req permissio
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
+	boundDialogWait(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
