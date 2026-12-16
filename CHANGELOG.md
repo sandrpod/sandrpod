@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+## [0.13.17] - 2026-12-16
+
+### Security
+
+- **Requests proxied into a worker followed redirects.** Both tunnel HTTP
+  clients and the poder's stream proxy client now hand a 3xx back to the caller
+  instead of following it. A sandbox controls its own `Location` header and a
+  worker's mux answers a `..` path with a redirect; following either re-issued
+  the request — with the server's authority — to another sandbox's toolbox or a
+  poder-internal route. The 3xx is relayed unchanged.
+- **A decoded `.` or `..` segment in a sandbox sub-path reached the worker.**
+  `%2e%2e` arrives as `..`, and the path after `/api/v1/sandboxes/{name}/` is
+  spliced into a URL the worker routes again, so the worker's mux cleaned it
+  into a redirect to another sandbox or a control route. Such a path is refused
+  with `400` on both `/api/v1/sandboxes/{name}/…` and the E2B port proxy before
+  it is spliced.
+
 ## [0.13.16] - 2026-12-01
 
 ### Security

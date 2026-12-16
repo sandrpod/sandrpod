@@ -5,6 +5,16 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.17
+
+Two redirect-handling fixes on the path from the control plane into a worker.
+If you run a shared fleet or the E2B surface, upgrade.
+
+| Area | What changed |
+|---|---|
+| Redirects | The tunnel clients and the poder's stream proxy client no longer follow a `3xx`: a sandbox controls its `Location` header and a worker's mux answers a `..` path with a redirect, and following either re-issued the request with the server's authority to another sandbox's toolbox or a poder-internal route. The `3xx` is now relayed to the caller |
+| Dot segments | `%2e%2e` decodes to `..` and used to reach the worker, whose mux cleaned it into a redirect across sandboxes. `/api/v1/sandboxes/{name}/…` and the E2B port proxy refuse a decoded `.` or `..` segment with `400` before splicing the path |
+
 ## 0.13.16
 
 A full-repository audit: security fixes on every surface, and a class of

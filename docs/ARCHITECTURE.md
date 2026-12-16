@@ -1,6 +1,6 @@
 # SandrPod Architecture
 
-> **Version**: v0.13.16
+> **Version**: v0.13.17
 > **Updated**: 2026-11
 > 中文版：[ARCHITECTURE.zh.md](ARCHITECTURE.zh.md)
 >
