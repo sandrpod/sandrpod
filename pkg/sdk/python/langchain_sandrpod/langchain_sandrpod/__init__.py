@@ -15,8 +15,14 @@
     content = sb.read("/workspace/main.py")
 """
 
+from importlib.metadata import PackageNotFoundError, version
+
 from langchain_sandrpod.client import SandrPodClient
 from langchain_sandrpod.sandbox import SandrPodSandbox, WatchHandle
 
 __all__ = ["SandrPodClient", "SandrPodSandbox", "WatchHandle"]
-__version__ = "0.1.0"
+
+try:
+    __version__ = version("langchain-sandrpod")
+except PackageNotFoundError:  # a source checkout that was never installed
+    __version__ = "0+unknown"

@@ -27,12 +27,15 @@ BaseSandbox 默认通过 ``execute()`` 跑 ``python3 -c "..."`` 脚本来实现
 （``C:\\foo`` / ``D:/bar``）两种形式，仅拒纯相对路径。真正的安全决策回归
 toolbox 服务端的 ``resolveAndAuthorize`` + permission_mode（off/prompt/
 strict）。
+
+异步方法同理：BaseSandbox 自 0.6.12 起自带 ``als / aread / awrite / aedit /
+agrep / aglob``，它们经 ``aexecute()`` 跑脚本，会绕过这里的同步覆盖。本类把
+它们指回 BackendProtocol 的默认实现（线程里调用同步方法），见类体末尾。
 """
 
 from __future__ import annotations
 
 import base64
-import fnmatch
 import json
 import logging
 import ntpath
@@ -40,15 +43,16 @@ import os
 import posixpath
 import urllib.parse
 import re
+import time
+
+from typing import Any
 
 import httpx
 
-#: BaseSandbox's cap on a base64 preview; kept in sync with upstream when it is
-#: importable, and pinned to the same value otherwise.
-MAX_BINARY_BYTES = 500 * 1024
-
 try:
     from deepagents.backends.protocol import (
+        BackendProtocol,
+        DeleteResult,
         EditResult,
         ExecuteResponse,
         FileData,
@@ -62,27 +66,23 @@ try:
         ReadResult,
         WriteResult,
     )
-    from deepagents.backends.sandbox import BaseSandbox
+    from deepagents.backends.sandbox import (
+        MAX_BINARY_BYTES,
+        MAX_OUTPUT_BYTES,
+        TRUNCATION_MSG,
+        BaseSandbox,
+    )
+    from deepagents.backends.utils import (
+        InvalidGlobPatternError,
+        compile_grep_include_glob,
+        normalize_read_bounds,
+    )
 
 except ImportError as exc:
     raise ImportError(
-        "langchain-sandrpod requires the deepagents package.\n"
-        "Install with:  pip install 'deepagents>=0.5.0,<0.8.0'"
+        "langchain-sandrpod requires deepagents 0.7.49 or newer.\n"
+        "Install with:  pip install 'deepagents>=0.7.49,<0.8.0'"
     ) from exc
-
-# DeleteResult is present only in deepagents versions that added the native
-# `delete` backend method. Import it separately with a shim fallback so this
-# package still imports on older deepagents (where the framework never calls
-# delete()). Defining delete() is harmless there — nothing invokes it.
-try:
-    from deepagents.backends.protocol import DeleteResult
-except ImportError:  # pragma: no cover - deepagents without native delete
-    from dataclasses import dataclass as _dataclass
-
-    @_dataclass
-    class DeleteResult:  # type: ignore[no-redef]
-        error: str | None = None
-        path: str | None = None
 
 logger = logging.getLogger(__name__)
 
@@ -91,9 +91,15 @@ logger = logging.getLogger(__name__)
 # 不接受纯相对路径——保留 SDK 协议「明确的绝对路径」原意。
 _VALID_PATH = re.compile(r"^([a-zA-Z]:|/)")
 
-# read() 单次输出上限，避免大文件 base64 后撑爆传输/上游缓冲。与
-# BaseSandbox.MAX_OUTPUT_BYTES 保持一致以便 LLM 拿到的语义不漂移。
-_MAX_OUTPUT_BYTES = 500 * 1024
+# The toolbox stops a content search here. One that predates `detail=true` does
+# not say so, and a result of exactly this size is the only hint.
+_LEGACY_FIND_CAP = 5000
+
+# Bounds for the client-side glob walk used against an older toolbox. The time
+# budget stays under deepagents' own 30 s limit on a glob call.
+_WALK_TIME_BUDGET = 20.0
+_WALK_MAX_MATCHES = 10000
+_WALK_PRUNE_AT_ROOT = frozenset({"/proc", "/sys", "/dev"})
 
 
 def _is_valid_path(path: str) -> bool:
@@ -167,14 +173,11 @@ class SandrPodSandbox(BaseSandbox):
 
         from langchain_sandrpod import SandrPodSandbox
         from deepagents import create_deep_agent
-        from deepagents.middleware import FilesystemMiddleware
 
         sb = SandrPodSandbox(sandbox_name="agent-sb",
                              api_url="http://localhost:8080",
                              api_token="...")
-        agent = create_deep_agent(
-            middleware=[FilesystemMiddleware(backend=sb)]
-        )
+        agent = create_deep_agent(model=model, backend=sb)
     """
 
     # 每次 execute() 调用后额外留给 HTTP 层的缓冲时间（秒）
@@ -506,13 +509,15 @@ class SandrPodSandbox(BaseSandbox):
         stderr: str = data.get("stderr") or ""
         exit_code: int | None = data.get("exit_code")
 
-        # output 以 stdout 为主；失败时附上 stderr 供排查
+        # The protocol asks for combined output. stderr is marked so the model
+        # can tell a warning from the command's result, and dropping it on
+        # success would hide deprecation notices and partial failures.
         output = stdout
-        if stderr.strip() and exit_code != 0:
-            output = stdout + f"\n<stderr>{stderr.strip()}</stderr>"
-        elif not stdout and stderr:
-            # 命令无 stdout 输出但有 stderr（如 stderr-only 工具）
-            output = stderr
+        if stderr.strip():
+            if stdout or exit_code != 0:
+                output = stdout + f"\n<stderr>{stderr.strip()}</stderr>"
+            else:
+                output = stderr
 
         return ExecuteResponse(output=output, exit_code=exit_code)
 
@@ -595,43 +600,46 @@ class SandrPodSandbox(BaseSandbox):
         Args:
             files: ``[(absolute path, contents), …]``.
         """
-        results: list[FileUploadResponse] = []
-        for path, content in files:
-            if not _is_valid_path(path):
-                results.append(FileUploadResponse(path=path, error="invalid_path"))
-                continue
+        return [
+            FileUploadResponse(
+                path=path,
+                error=(
+                    "invalid_path"
+                    if not _is_valid_path(path) or not _split_dir_basename(path)[1]
+                    else "permission_denied"
+                    if self._put_file(path, content) is not None
+                    else None
+                ),
+            )
+            for path, content in files
+        ]
 
-            dir_path, filename = _split_dir_basename(path)
-            if not filename:
-                results.append(FileUploadResponse(path=path, error="invalid_path"))
-                continue
+    def _put_file(self, path: str, content: bytes) -> str | None:
+        """Create or replace one file, creating missing parents.
 
-            # The protocol makes upload responsible for the parent path: a
-            # caller uploading into a directory that does not exist yet is
-            # normal, and the toolbox's upload endpoint refuses it.
-            if dir_path and self._mkdir_p(dir_path) is not None:
-                results.append(
-                    FileUploadResponse(path=path, error="permission_denied")
-                )
-                continue
-
-            try:
-                resp = self._http.post(
-                    self._toolbox_url("files/upload"),
-                    params={"path": dir_path},
-                    files={"file": (filename, content, "application/octet-stream")},
-                    timeout=self._FILE_HTTP_TIMEOUT,
-                )
-                if resp.is_success:
-                    results.append(FileUploadResponse(path=path, error=None))
-                else:
-                    results.append(
-                        FileUploadResponse(path=path, error="permission_denied")
-                    )
-            except httpx.RequestError:
-                results.append(FileUploadResponse(path=path, error="permission_denied"))
-
-        return results
+        Returns:
+            An error description, or ``None`` on success.
+        """
+        dir_path, filename = _split_dir_basename(path)
+        # The protocol makes upload responsible for the parent path: a caller
+        # writing into a directory that does not exist yet is normal, and the
+        # toolbox would take the missing directory for the file's own name.
+        if dir_path:
+            mkdir_err = self._mkdir_p(dir_path)
+            if mkdir_err is not None:
+                return f"cannot create parent directory '{dir_path}': {mkdir_err}"
+        try:
+            resp = self._http.post(
+                self._toolbox_url("files/upload"),
+                params={"path": dir_path},
+                files={"file": (filename, content, "application/octet-stream")},
+                timeout=self._FILE_HTTP_TIMEOUT,
+            )
+        except httpx.RequestError as exc:
+            return f"request error: {exc}"
+        if resp.is_success:
+            return None
+        return f"server returned {resp.status_code}: {resp.text[:200]}"
 
     # ------------------------------------------------------------------ #
     # High-level file operations — ls / read / write / edit / grep / glob #
@@ -644,7 +652,10 @@ class SandrPodSandbox(BaseSandbox):
         """
         if not _is_valid_path(path):
             return LsResult(error=f"Invalid path: {path}")
+        return self._list_dir(path)
 
+    def _list_dir(self, path: str) -> LsResult:
+        """List a directory; an empty path is the sandbox's work_dir."""
         try:
             resp = self._http.get(
                 self._toolbox_url("files"),
@@ -687,6 +698,11 @@ class SandrPodSandbox(BaseSandbox):
         on first access; for the usual LLM editing case — code and documents
         of tens to hundreds of KB — that is acceptable.
 
+        The window metadata (``total_lines``, ``next_offset``…) is what tells
+        the model there is more to read, so every text page carries it. Line
+        endings are normalised to LF and the page has no trailing newline, as
+        in BaseSandbox.
+
         Binary files (those that fail UTF-8 decoding) come back base64-encoded
         and unpaged.
         """
@@ -722,9 +738,8 @@ class SandrPodSandbox(BaseSandbox):
                 # Same cap and message as BaseSandbox: base64 of a large binary
                 # is both useless to a model and enough to blow a transport.
                 return ReadResult(
-                    error=f"Binary file exceeds maximum preview size of "
-                    f"{MAX_BINARY_BYTES} bytes ({len(raw)} bytes). "
-                    f"Use download_files() to retrieve it."
+                    error=f"File '{file_path}': Binary file exceeds maximum "
+                    f"preview size of {MAX_BINARY_BYTES} bytes"
                 )
             return ReadResult(
                 file_data=FileData(
@@ -733,71 +748,66 @@ class SandrPodSandbox(BaseSandbox):
                 )
             )
 
-        # 文本：按行切，保留行尾
-        lines = text.splitlines(keepends=True)
+        if not text:
+            return ReadResult(file_data=FileData(content="", encoding="utf-8"))
+
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if lines[-1] == "":
+            lines.pop()
         total = len(lines)
-        offset = max(int(offset), 0)
-        if limit is None:
-            # Unlimited is expressed by omitting the limit; an explicit 0 means
-            # zero lines, which the standard suite checks.
-            page = lines[offset:]
-        else:
-            page = lines[offset : offset + max(int(limit), 0)]
-        content = "".join(page)
+        # Unlimited is expressed by limit=None; an explicit 0 means zero lines.
+        offset, limit = normalize_read_bounds(offset, total if limit is None else limit)
+        if limit == 0:
+            return ReadResult(
+                file_data=FileData(content="", encoding="utf-8"),
+                no_lines_requested=True,
+            )
+        if offset >= total:
+            return ReadResult(
+                error=f"File '{file_path}': Line offset {offset} exceeds file "
+                f"length ({total} lines)"
+            )
+
+        page = lines[offset : offset + limit]
+        content = "\n".join(page)
+        returned = len(page)
 
         # 单次输出上限保护
         encoded = content.encode("utf-8")
-        if len(encoded) > _MAX_OUTPUT_BYTES:
-            content = encoded[:_MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore")
-            content += (
-                f"\n\n[... truncated at {_MAX_OUTPUT_BYTES} bytes. "
-                f"Total lines: {total}. Use offset/limit for further pagination ...]"
-            )
+        cap = MAX_OUTPUT_BYTES - len(TRUNCATION_MSG.encode("utf-8"))
+        if len(encoded) > cap:
+            shown = encoded[:cap].decode("utf-8", errors="ignore")
+            # Resume after the last line shown whole, so none is skipped. When
+            # even the first does not fit, advance by one to keep progressing.
+            returned = shown.count("\n") or 1
+            content = shown + TRUNCATION_MSG
 
-        return ReadResult(file_data=FileData(content=content, encoding="utf-8"))
+        end = offset + returned
+        return ReadResult(
+            file_data=FileData(content=content, encoding="utf-8"),
+            total_lines=total,
+            start_line=offset + 1,
+            end_line=end,
+            next_offset=end if end < total else None,
+        )
 
     def write(
         self,
         file_path: str,
         content: str,
     ) -> WriteResult:
-        """Create a **new** file; an existing path is an error.
+        """Write a file, creating it or replacing it entirely.
 
-        The protocol is explicit — "write content to a new file in the
-        filesystem, error if file exists" — and both the reference backends and
-        langchain's sandbox conformance suite enforce it. Overwriting is what
-        :meth:`edit` is for, and conflating the two is how an agent silently
-        destroys a file it meant to modify.
-
-        Steps: validate the path, create parent directories (mkdir -p), then
-        upload. The existence check is a stat before the upload, because the
-        toolbox's upload truncates.
+        deepagents 0.7 made this the contract, and tells the model so in the
+        ``write_file`` description. (Before 0.7 an existing path was an error,
+        and langchain-tests 1.2.0 still checks for that.) Missing parent
+        directories are created.
         """
-        if not _is_valid_path(file_path):
+        if not _is_valid_path(file_path) or not _split_dir_basename(file_path)[1]:
             return WriteResult(error=f"Invalid path: {file_path}")
-
-        if self._file_exists(file_path):
-            return WriteResult(
-                error=f"Cannot write to {file_path} because it already exists. "
-                f"Read and then make an edit, or write to a new path."
-            )
-
-        # 确保父目录存在（MkdirAll 幂等，父目录已在则不动）
-        parent, _ = _split_dir_basename(file_path)
-        if parent:
-            mkdir_err = self._mkdir_p(parent)
-            if mkdir_err is not None:
-                return WriteResult(
-                    error=f"Failed to create parent directory '{parent}': {mkdir_err}"
-                )
-
-        # 写入
-        responses = self.upload_files([(file_path, content.encode("utf-8"))])
-        if not responses:
-            return WriteResult(error="Upload returned no response")
-        r = responses[0]
-        if r.error:
-            return WriteResult(error=f"Failed to write file '{file_path}': {r.error}")
+        err = self._put_file(file_path, content.encode("utf-8"))
+        if err is not None:
+            return WriteResult(error=f"Failed to write file '{file_path}': {err}")
         return WriteResult(path=file_path)
 
     def _file_exists(self, file_path: str) -> bool:
@@ -950,22 +960,41 @@ class SandrPodSandbox(BaseSandbox):
         pattern: str,
         path: str | None = None,
         glob: str | None = None,
+        *,
+        max_count: int | None = None,
+        ignore_case: bool = False,
     ) -> GrepResult:
         """Search a directory for lines containing pattern, via the toolbox's ``GET /files/find``.
 
         Args:
-            pattern: A literal substring — not a regular expression.
-            path:    Search root; defaults to the sandbox's work_dir.
-            glob:    Optional filename filter (e.g. ``*.py``). The toolbox does
-                     not support this server-side, so it is applied here with
-                     ``fnmatch`` after the results come back.
+            pattern:     A literal substring — not a regular expression.
+            path:        Search root; defaults to the sandbox's work_dir.
+            glob:        Optional file filter. ``*.py`` matches basenames at any
+                         depth, ``src/**/*.py`` paths relative to the root.
+            max_count:   Total cap on matches. Hitting it, or the toolbox's own
+                         cap, sets ``truncated``.
+            ignore_case: Match case-insensitively.
+
+        Directories named in ``grep_exclude_dirs`` (``.git`` by default) are
+        skipped below the root.
         """
-        search_path = path if path is not None else "."
+        params: dict[str, Any] = {
+            "path": path if path is not None else ".",
+            "pattern": pattern,
+            "detail": "true",
+            "exclude_dir": list(self.grep_exclude_dirs),
+        }
+        if glob:
+            params["glob"] = glob
+        if ignore_case:
+            params["ignore_case"] = "true"
+        if max_count is not None:
+            params["max_count"] = max(max_count, 1)
 
         try:
             resp = self._http.get(
                 self._toolbox_url("files/find"),
-                params={"path": search_path, "pattern": pattern},
+                params=params,
                 timeout=self._FILE_HTTP_TIMEOUT,
             )
         except httpx.RequestError as exc:
@@ -977,38 +1006,86 @@ class SandrPodSandbox(BaseSandbox):
             )
 
         try:
-            data = resp.json() or []
+            data = resp.json()
         except ValueError as exc:
             return GrepResult(error=f"Invalid response: {exc}")
 
-        matches: list[GrepMatch] = []
-        for item in data:
-            file_path = item.get("file", "")
-            if glob and not fnmatch.fnmatch(_split_dir_basename(file_path)[1], glob):
-                continue
-            matches.append(
-                {
-                    "path": file_path,
-                    "line": int(item.get("line", 0)),
-                    "text": item.get("content", ""),
-                }
-            )
-        return GrepResult(matches=matches)
+        if isinstance(data, dict):
+            items, truncated = data.get("matches") or [], bool(data.get("truncated"))
+        else:
+            # A toolbox older than `detail` answers with a bare array and has
+            # ignored every filter above.
+            if ignore_case:
+                return GrepResult(
+                    error="Case-insensitive search needs a newer toolbox than "
+                    "this sandbox runs. Search again with ignore_case=false."
+                )
+            items = data or []
+            truncated = len(items) >= _LEGACY_FIND_CAP
+            try:
+                items, partial = self._filter_legacy_matches(items, path, glob)
+            except InvalidGlobPatternError as exc:
+                return GrepResult(error=str(exc))
+            truncated = truncated or partial
 
-    def glob(self, pattern: str, path: str = "/") -> GlobResult:
-        """Match filenames by glob, via the toolbox's ``GET /files/search``.
+        if max_count is not None and len(items) > max_count:
+            items, truncated = items[: max(max_count, 0)], True
+        matches: list[GrepMatch] = [
+            {
+                "path": item.get("file", ""),
+                "line": int(item.get("line", 0)),
+                "text": item.get("content", ""),
+            }
+            for item in items
+        ]
+        return GrepResult(matches=matches, truncated=truncated)
 
-        The toolbox implements this as
-        ``filepath.Glob(filepath.Join(path, pattern))``, so the semantics are
-        Go's ``filepath.Glob``: it does not recurse into subdirectories, and
-        Go's implementation does not support ``**`` either. This is not fully
-        equivalent to BaseSandbox's pathlib.glob — for recursive matching, use
-        grep and de-duplicate on the path field.
+    def _filter_legacy_matches(
+        self, items: list[dict[str, Any]], path: str | None, glob: str | None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Apply the glob and directory exclusions an older toolbox ignored.
+
+        Returns:
+            The surviving matches, and whether the filter itself was incomplete.
+        """
+        root = (path or "").replace("\\", "/")
+        excluded = set(self.grep_exclude_dirs)
+
+        def included_dir(file: str) -> bool:
+            dirs = file.replace("\\", "/").removeprefix(root).split("/")[:-1]
+            return excluded.isdisjoint(dirs)
+
+        items = [i for i in items if included_dir(i.get("file", ""))]
+        if not glob or not items:
+            return items, False
+        if "/" not in glob:
+            matches = compile_grep_include_glob(glob)
+            return [
+                i for i in items if matches(_split_dir_basename(i.get("file", ""))[1])
+            ], False
+        # A path glob is relative to the root as the toolbox resolved it, which
+        # the matches alone do not reveal; the walk reports the same paths.
+        listed = self.glob(glob, path)
+        if listed.error:
+            raise InvalidGlobPatternError(listed.error)
+        files = {m["path"] for m in listed.matches or []}
+        return [i for i in items if i.get("file") in files], listed.truncated
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        """Find files by glob, via the toolbox's ``GET /files/search``.
+
+        Follows the deepagents contract: ``*.py`` matches at any depth,
+        ``src/**/*.py`` matches relative to the root, only regular files are
+        returned, and an incomplete result says so in ``truncated``.
+
+        Args:
+            pattern: The glob.
+            path:    Search root; defaults to the sandbox's work_dir.
         """
         try:
             resp = self._http.get(
                 self._toolbox_url("files/search"),
-                params={"path": path, "pattern": pattern},
+                params={"path": path or "", "pattern": pattern, "recursive": "true"},
                 timeout=self._FILE_HTTP_TIMEOUT,
             )
         except httpx.RequestError as exc:
@@ -1024,10 +1101,64 @@ class SandrPodSandbox(BaseSandbox):
         except ValueError as exc:
             return GlobResult(error=f"Invalid response: {exc}")
 
-        matches: list[FileInfo] = [
-            {"path": fp} for fp in (data.get("files") or [])
-        ]
-        return GlobResult(matches=matches)
+        if not data.get("recursive"):
+            # An older toolbox ignored `recursive` and matched one level only,
+            # which would read as "no such file". Walk the tree instead.
+            return self._glob_by_walking(pattern, path or "")
+        return GlobResult(
+            matches=[{"path": fp, "is_dir": False} for fp in data.get("files") or []],
+            truncated=bool(data.get("truncated")),
+            truncation_reason=data.get("truncation_reason"),
+        )
+
+    def _glob_by_walking(self, pattern: str, root: str) -> GlobResult:
+        """Glob for a toolbox without recursive search, one listing per directory."""
+        try:
+            matches = compile_grep_include_glob(pattern)
+        except InvalidGlobPatternError as exc:
+            return GlobResult(error=str(exc))
+
+        deadline = time.monotonic() + _WALK_TIME_BUDGET
+        found: list[FileInfo] = []
+        unreadable = False
+        pending = [(root, "")]
+        while pending:
+            directory, prefix = pending.pop()
+            if time.monotonic() > deadline or len(found) >= _WALK_MAX_MATCHES:
+                return GlobResult(
+                    matches=found, truncated=True, truncation_reason="budget"
+                )
+            listing = self._list_dir(directory)
+            if listing.error:
+                if not prefix:
+                    return GlobResult(error=listing.error)
+                unreadable = True
+                continue
+            for entry in listing.entries or []:
+                full = entry["path"]
+                rel = prefix + _split_dir_basename(full)[1]
+                if entry.get("is_dir"):
+                    if full not in _WALK_PRUNE_AT_ROOT:
+                        pending.append((full, rel + "/"))
+                elif matches(rel):
+                    found.append({"path": full, "is_dir": False})
+        found.sort(key=lambda info: info["path"])
+        return GlobResult(
+            matches=found,
+            truncated=unreadable,
+            truncation_reason="unreadable" if unreadable else None,
+        )
+
+    # BaseSandbox overrides these six to run scripts through aexecute(), which
+    # would bypass every method above whenever the agent runs async (ainvoke,
+    # LangGraph server): no file permission gate, and a python3 the sandbox may
+    # not have. The protocol's own versions call the sync methods in a thread.
+    als = BackendProtocol.als
+    aread = BackendProtocol.aread
+    awrite = BackendProtocol.awrite
+    aedit = BackendProtocol.aedit
+    agrep = BackendProtocol.agrep
+    aglob = BackendProtocol.aglob
 
     # ------------------------------------------------------------------
     # Egress policy

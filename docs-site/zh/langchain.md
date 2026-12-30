@@ -18,7 +18,7 @@ from langchain_sandrpod import SandrPodClient
 from deepagents import create_deep_agent
 
 client = SandrPodClient(api_url=os.environ["SANDRPOD_API_URL"],
-                        token=os.environ["SANDRPOD_API_TOKEN"])
+                        api_token=os.environ["SANDRPOD_API_TOKEN"])
 
 sb = client.get_sandbox("my-sandbox")
 agent = create_deep_agent(model=model, backend=sb)

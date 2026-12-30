@@ -8,7 +8,7 @@ description = "SandrPod sandbox integration for Deep Agents"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "SandrPod Contributors" }]
-version = "0.2.7"
+version = "0.3.0"
 requires-python = ">=3.11,<4.0"
 
 classifiers = [
@@ -22,7 +22,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "deepagents>=0.5.0,<0.8.0",
+    "deepagents>=0.7.49,<0.8.0",
     "httpx>=0.27.0",
 ]
 
@@ -39,6 +39,7 @@ test = [
     "pytest-asyncio>=1.3.0",
     "pytest-cov",
     "respx>=0.21.0",      # httpx mock library
+    "langchain-tests>=1.2.0,<2.0.0",  # sandbox conformance suite
 ]
 
 [tool.pytest.ini_options]

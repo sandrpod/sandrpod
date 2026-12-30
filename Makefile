@@ -1,4 +1,4 @@
-.PHONY: build build-all test vet lint clean docker docker-poder docker-toolbox docker-toolbox-centos help
+.PHONY: build build-all test test-langchain vet lint clean docker docker-poder docker-toolbox docker-toolbox-centos help
 
 # ─── Go binaries ────────────────────────────────────────────────────────────
 
@@ -90,6 +90,9 @@ _docker_tray:
 
 test: ## Run all tests with race detector
 	go test -race -timeout 120s ./...
+
+test-langchain: ## Run the langchain-sandrpod tests and conformance suite against a live server + agent
+	./scripts/test-langchain.sh
 
 vet: ## Run go vet
 	go vet ./...

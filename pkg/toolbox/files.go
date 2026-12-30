@@ -14,11 +14,14 @@ package toolbox
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sandrpod/sandrpod/pkg/homedir"
 	"github.com/sandrpod/sandrpod/pkg/permission"
@@ -206,6 +209,112 @@ func (e *Executor) SearchFiles(ctx context.Context, path, pattern string) (*Sear
 	return &SearchFilesResult{Files: files}, nil
 }
 
+// Bounds on a recursive glob. Hitting one marks the result truncated; it never
+// fails the search.
+const (
+	treeMaxMatches = 10000
+	treeTimeBudget = 5 * time.Second
+	findTimeBudget = 15 * time.Second
+)
+
+// Why a TreeSearchResult is incomplete. The two need different remedies:
+// narrowing the pattern helps the first and can never help the second.
+const (
+	TruncatedByBudget     = "budget"
+	TruncatedByUnreadable = "unreadable"
+)
+
+// TreeSearchResult is the outcome of a recursive glob.
+type TreeSearchResult struct {
+	Files []string `json:"files"`
+	// Recursive is always true. A client that asked for a recursive search
+	// checks it, because a toolbox predating the option ignores the parameter
+	// and answers with filepath.Glob's single-level matches.
+	Recursive        bool   `json:"recursive"`
+	Truncated        bool   `json:"truncated"`
+	TruncationReason string `json:"truncation_reason,omitempty"`
+}
+
+// SearchTree finds regular files under path matching a recursive glob; see
+// globtree.go for the pattern language.
+func (e *Executor) SearchTree(ctx context.Context, path, pattern string) (*TreeSearchResult, error) {
+	glob, err := compileTreeGlob(pattern)
+	if err != nil {
+		return nil, err
+	}
+	safe, err := e.resolveAndAuthorize(ctx, path, permission.ModeRead, "files.search")
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(safe)
+	if err != nil {
+		return nil, fmt.Errorf("failed to search: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("failed to search: %q is not a directory", path)
+	}
+
+	allowed := e.treeReadFilter(safe)
+	deadline := time.Now().Add(treeTimeBudget)
+	res := &TreeSearchResult{Files: []string{}, Recursive: true}
+	err = filepath.WalkDir(safe, func(p string, d fs.DirEntry, werr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if werr != nil {
+			// One unreadable subtree must not discard the rest, but the caller
+			// has to know the answer has a hole in it.
+			res.Truncated, res.TruncationReason = true, TruncatedByUnreadable
+			return nil
+		}
+		if time.Now().After(deadline) {
+			res.Truncated, res.TruncationReason = true, TruncatedByBudget
+			return filepath.SkipAll
+		}
+		if d.IsDir() {
+			if p != safe && (isPseudoFS(p) || !allowed(p)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(safe, p)
+		if err != nil || !glob.match(filepath.ToSlash(rel)) {
+			return nil
+		}
+		// WalkDir does not follow links, so only the leaf can point elsewhere.
+		resolved := p
+		if d.Type()&os.ModeSymlink != 0 {
+			if resolved, err = filepath.EvalSymlinks(p); err != nil {
+				return nil
+			}
+		}
+		if !allowed(resolved) {
+			return nil
+		}
+		if st, err := os.Stat(resolved); err != nil || !st.Mode().IsRegular() {
+			return nil
+		}
+		if len(res.Files) >= treeMaxMatches {
+			res.Truncated, res.TruncationReason = true, TruncatedByBudget
+			return filepath.SkipAll
+		}
+		res.Files = append(res.Files, p)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to search: %w", err)
+	}
+	sort.Strings(res.Files)
+	return res, nil
+}
+
+// isPseudoFS reports the kernel filesystems a search rooted at "/" must not
+// enter: they never hold user files, are effectively endless, and some of their
+// entries block when read.
+func isPseudoFS(p string) bool {
+	return p == "/proc" || p == "/sys" || p == "/dev"
+}
+
 // treeReadFilter returns a predicate for paths reached beneath root, an
 // already-authorized directory. The argument must be symlink-resolved. A path
 // is allowed when it is still inside root, outside the read blacklist, and
@@ -231,8 +340,52 @@ func (e *Executor) treeReadFilter(root string) func(resolved string) bool {
 	}
 }
 
+// findMaxMatches is the hard cap on matches from one content search.
+const findMaxMatches = 5000
+
+// FindOptions narrows a content search. The zero value is a plain search.
+type FindOptions struct {
+	IgnoreCase bool
+	// Glob restricts the search to matching files; see globtree.go. It is
+	// ignored when the search root is itself a file.
+	Glob string
+	// ExcludeDirs are directory names skipped at any depth below the root.
+	ExcludeDirs []string
+	// MaxCount caps the matches returned across all files. 0 means
+	// findMaxMatches, which is also the ceiling.
+	MaxCount int
+	// TimeBudget stops the walk and marks the result truncated, and keeps a
+	// search of "/" out of the pseudo-filesystems. 0 is the original unbounded
+	// walk.
+	TimeBudget time.Duration
+}
+
+// FindResult is the outcome of FindInFilesWith.
+type FindResult struct {
+	Matches []*FindMatch `json:"matches"`
+	// Truncated means at least one more match, or part of the tree, was left out.
+	Truncated bool `json:"truncated"`
+}
+
 // FindInFiles searches file contents for lines containing pattern, walking the directory tree.
 func (e *Executor) FindInFiles(ctx context.Context, path, pattern string) ([]*FindMatch, error) {
+	res, err := e.FindInFilesWith(ctx, path, pattern, FindOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return res.Matches, nil
+}
+
+// FindInFilesWith is FindInFiles with filters, and reports whether it stopped early.
+func (e *Executor) FindInFilesWith(ctx context.Context, path, pattern string, opts FindOptions) (*FindResult, error) {
+	var glob *treeGlob
+	if opts.Glob != "" {
+		g, err := compileTreeGlob(opts.Glob)
+		if err != nil {
+			return nil, err
+		}
+		glob = g
+	}
 	safe, err := e.resolveAndAuthorize(ctx, path, permission.ModeRead, "files.find")
 	if err != nil {
 		return nil, err
@@ -244,15 +397,36 @@ func (e *Executor) FindInFiles(ctx context.Context, path, pattern string) ([]*Fi
 	// Bounds so a walk over a huge tree (or `/`) can't exhaust memory: skip
 	// oversized/binary files instead of slurping them whole, and stop once
 	// enough matches are collected.
-	const (
-		findMaxFileSize = 5 << 20 // 5 MiB per file
-		findMaxMatches  = 5000
-	)
+	const findMaxFileSize = 5 << 20 // 5 MiB per file
+	limit := findMaxMatches
+	if opts.MaxCount > 0 && opts.MaxCount < limit {
+		limit = opts.MaxCount
+	}
+	contains := strings.Contains
+	if opts.IgnoreCase {
+		pattern = strings.ToLower(pattern)
+		contains = func(line, pat string) bool { return strings.Contains(strings.ToLower(line), pat) }
+	}
+	var deadline time.Time
+	if opts.TimeBudget > 0 {
+		deadline = time.Now().Add(opts.TimeBudget)
+	}
+	excluded := make(map[string]bool, len(opts.ExcludeDirs))
+	for _, d := range opts.ExcludeDirs {
+		excluded[d] = true
+	}
 	allowed := e.treeReadFilter(safe)
-	var results []*FindMatch
+	res := &FindResult{}
 	err = filepath.Walk(safe, func(filePath string, info os.FileInfo, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return nil // skip files that cannot be accessed
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			res.Truncated = true
+			return filepath.SkipAll
 		}
 		// Walk does not descend through symlinked directories, so every
 		// component above a leaf is a real directory; only the leaf may be a link,
@@ -272,7 +446,16 @@ func (e *Executor) FindInFiles(ctx context.Context, path, pattern string) ([]*Fi
 			return nil
 		}
 		if info.IsDir() {
+			if filePath != safe && (excluded[info.Name()] || (opts.TimeBudget > 0 && isPseudoFS(filePath))) {
+				return filepath.SkipDir
+			}
 			return nil
+		}
+		if glob != nil && filePath != safe {
+			rel, err := filepath.Rel(safe, filePath)
+			if err != nil || !glob.match(filepath.ToSlash(rel)) {
+				return nil
+			}
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			st, err := os.Stat(resolved)
@@ -289,15 +472,16 @@ func (e *Executor) FindInFiles(ctx context.Context, path, pattern string) ([]*Fi
 		}
 
 		for i, line := range strings.Split(string(content), "\n") {
-			if strings.Contains(line, pattern) {
-				results = append(results, &FindMatch{
+			if contains(line, pattern) {
+				if len(res.Matches) >= limit {
+					res.Truncated = true
+					return filepath.SkipAll // enough — stop the walk
+				}
+				res.Matches = append(res.Matches, &FindMatch{
 					File:    filePath,
 					Line:    i + 1,
 					Content: line,
 				})
-				if len(results) >= findMaxMatches {
-					return filepath.SkipAll // enough — stop the walk
-				}
 			}
 		}
 		return nil
@@ -306,7 +490,7 @@ func (e *Executor) FindInFiles(ctx context.Context, path, pattern string) ([]*Fi
 	if err != nil {
 		return nil, fmt.Errorf("failed to find: %w", err)
 	}
-	return results, nil
+	return res, nil
 }
 
 // ReplaceResult reports the outcome of a text replacement operation on a single file.

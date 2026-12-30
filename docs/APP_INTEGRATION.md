@@ -121,16 +121,14 @@ cannot widen what it was given: the policy lives in the sandbox record and the
 server validates it.
 
 **Conformance.** langchain ships `SandboxIntegrationTests` for backend
-implementations. Run against this one: **69/86**, and — the part that matters —
-**every remaining failure is one deepagents' own `LocalShellBackend` also
-fails** (glob path shape, binary previews, async/large-payload cases). The
-interesting overlap: we pass 18 tests upstream fails (write with unicode, spaces,
-long content; edit; large stdout; `ls` of nested directories), because the
-toolbox does those natively. Three were genuinely ours and are fixed: `write`
-now creates *new* files only (the protocol says "error if file exists", and
-overwriting is what `edit` is for), `read(limit=0)` returns nothing instead of
-everything, and `upload_files` creates the parent directory the protocol makes it
-responsible for.
+implementations. `make test-langchain` runs it against a real server and agent,
+and CI does so on the oldest and newest supported deepagents. Result with
+deepagents 0.7.58 and langchain-tests 1.2.0: **80/87**. The other seven
+contradict the deepagents 0.7 protocol, and deepagents' own `BaseSandbox` fails
+the same ones: six `glob` tests expect relative paths or directories where
+deepagents returns absolute paths of files, and one expects `write` to refuse an
+existing file where deepagents overwrites. They are marked `xfail(strict)` with
+the reason in `tests/test_conformance.py`, so an updated suite will flag them.
 
 ## 5. Three deployment profiles
 

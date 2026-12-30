@@ -387,42 +387,12 @@ def test_watch_dir_handle():
 
 
 # ------------------------------------------------------------------ #
-# deepagents 契约适配：write 覆盖语义 + 原生 delete                     #
+# deepagents 契约适配：原生 delete（write 见 test_deepagents_contract）  #
 # ------------------------------------------------------------------ #
 
 from langchain_sandrpod.sandbox import DeleteResult  # noqa: E402
 
 _TB = f"{BASE_URL}/api/v1/sandboxes/{SB_NAME}/toolbox"
-
-
-@respx.mock
-def test_write_refuses_an_existing_file():
-    """write 只建新文件：协议是 "error if file exists"，edit 才是改写路径。
-
-    覆盖会把“我想改这一行”变成“整文件被替换”，一个写错就没有了。
-    """
-    info = respx.get(f"{_TB}/files/info").mock(return_value=httpx.Response(200))  # 已存在
-    upload = respx.post(f"{_TB}/files/upload").mock(return_value=httpx.Response(200))
-
-    sb = _make_sandbox()
-    res = sb.write("/w/f.txt", "hello")
-
-    assert res.error is not None and "already exists" in res.error
-    assert info.called
-    assert not upload.called, "已存在时不应上传（工具链的 upload 会截断）"
-
-
-@respx.mock
-def test_write_new_file_creates_parents():
-    info = respx.get(f"{_TB}/files/info").mock(return_value=httpx.Response(404))
-    folder = respx.post(f"{_TB}/files/folder").mock(return_value=httpx.Response(200))
-    upload = respx.post(f"{_TB}/files/upload").mock(return_value=httpx.Response(200))
-
-    sb = _make_sandbox()
-    res = sb.write("/w/f.txt", "hello")
-
-    assert res.error is None and res.path == "/w/f.txt"
-    assert info.called and folder.called and upload.called
 
 
 @respx.mock

@@ -8,6 +8,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) 
 
 ## [Unreleased]
 
+### Added
+
+- **Recursive file search in the toolbox.** `GET /files/search?recursive=true`
+  matches `*.py` at any depth and `src/**/*.py` relative to the root, returns
+  regular files only, and says when the result is incomplete (`truncated`,
+  `truncation_reason`). `GET /files/find?detail=true` accepts `glob`,
+  `ignore_case`, `max_count` and repeated `exclude_dir`, and reports
+  `truncated`. Without the new parameters both endpoints answer exactly as
+  before.
+- **`langchain-sandrpod` runs langchain's sandbox conformance suite in CI**,
+  against a real server and agent (`make test-langchain`).
+
+### Changed
+
+- **`langchain-sandrpod` 0.3.0 requires `deepagents>=0.7.49`.**
+  - `write` creates or overwrites, the contract since deepagents 0.7. (The
+    unreleased code on `main` refused an existing file; 0.2.7 on PyPI did not.)
+  - `execute` includes stderr of a command that succeeded.
+
+### Fixed
+
+- **`langchain-sandrpod` with current deepagents:**
+  - Async agents (`ainvoke`, LangGraph server) bypassed the file API: deepagents
+    0.6.12 added async file operations to `BaseSandbox` that run `python3`
+    scripts through the shell, so they skipped the agent's file permission gate
+    and failed where the sandbox has no `python3`.
+  - `glob("**/*.py")` found nothing and `glob("*.py")` only the top level;
+    `grep` with a path glob matched nothing. Sandboxes with an older toolbox are
+    handled on the client.
+  - `grep` supports `ignore_case`, skips `.git`, and reports truncation.
+  - `read` reports the window it returned and the next offset, so the model is
+    told when a file continues.
+
 ## [0.13.18] - 2026-12-16
 
 ### Fixed

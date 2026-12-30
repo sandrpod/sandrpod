@@ -76,6 +76,35 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -ldflags="-s -w" -o /dev/null ./cmd/server
 
+  langchain-sandrpod:
+    # The Python backend against a real server and agent, langchain's own
+    # sandbox suite included. A mock agrees with whatever the SDK believes: it
+    # passed while `**/*.py` found nothing and async agents skipped the file API.
+    if: ${{ github.server_url == 'https://github.com' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest deepagents we claim, and whatever is newest today.
+        deepagents: ["==0.7.49", "<0.8.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          pip install --upgrade pip   # --group needs pip 25.1
+          pip install -e pkg/sdk/python/langchain_sandrpod "deepagents${{ matrix.deepagents }}" \
+            --group pkg/sdk/python/langchain_sandrpod/pyproject.toml:test
+      - name: Test
+        run: ./scripts/test-langchain.sh -ra
+
   security:
     # Two scanners, two different questions: govulncheck asks "does a CVE in a
     # dependency reach code we actually call", gosec asks "does this source do the

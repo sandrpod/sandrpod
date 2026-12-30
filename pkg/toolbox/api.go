@@ -27,11 +27,21 @@ import (
 // writeError writes an appropriate HTTP status code based on the error type:
 // ErrAccessDenied → 403 Forbidden, all others → 500 Internal Server Error
 func writeError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrInvalidPattern) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if errors.Is(err, ErrAccessDenied) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
 	http.Error(w, err.Error(), http.StatusInternalServerError)
+}
+
+// queryBool reads a boolean query parameter; absent or malformed is false.
+func queryBool(r *http.Request, name string) bool {
+	v, _ := strconv.ParseBool(r.URL.Query().Get(name))
+	return v
 }
 
 // StreamRequest is the request payload for streaming code execution (passed as query parameters).
@@ -931,6 +941,19 @@ func (s *Server) filesSearchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// recursive=true selects the recursive glob; without it the endpoint keeps
+	// filepath.Glob's single-level semantics that existing clients rely on.
+	if queryBool(r, "recursive") {
+		result, err := s.executor.SearchTree(r.Context(), path, pattern)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(result)
+		return
+	}
+
 	result, err := s.executor.SearchFiles(r.Context(), path, pattern)
 	if err != nil {
 		writeError(w, err)
@@ -952,6 +975,39 @@ func (s *Server) filesFindHandler(w http.ResponseWriter, r *http.Request) {
 	pattern := r.URL.Query().Get("pattern")
 	if pattern == "" {
 		http.Error(w, "pattern is required", http.StatusBadRequest)
+		return
+	}
+
+	// detail=true answers with an object carrying `truncated` and enables the
+	// filters. The bare array is the original contract, and it is also how a
+	// client recognises a toolbox that ignored the filters it sent.
+	if queryBool(r, "detail") {
+		q := r.URL.Query()
+		maxCount := 0
+		if v := q.Get("max_count"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 {
+				http.Error(w, "max_count must be a positive integer", http.StatusBadRequest)
+				return
+			}
+			maxCount = n
+		}
+		result, err := s.executor.FindInFilesWith(r.Context(), path, pattern, FindOptions{
+			IgnoreCase:  queryBool(r, "ignore_case"),
+			Glob:        q.Get("glob"),
+			ExcludeDirs: q["exclude_dir"],
+			MaxCount:    maxCount,
+			TimeBudget:  findTimeBudget,
+		})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if result.Matches == nil {
+			result.Matches = []*FindMatch{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(result)
 		return
 	}
 
