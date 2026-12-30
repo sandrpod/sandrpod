@@ -1,6 +1,6 @@
 # SandrPod 架构文档
 
-> **版本**: v0.13.18
+> **版本**: v0.13.19
 > **更新日期**: 2026-11
 > English: [ARCHITECTURE.md](ARCHITECTURE.md)
 >

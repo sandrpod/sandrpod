@@ -5,6 +5,15 @@ description: 每个版本改了什么，其中哪些改动会破坏东西。
 
 # 发布说明
 
+## 0.13.19
+
+Toolbox 新增服务端递归文件搜索与内容过滤，同步对齐 `langchain-sandrpod 0.3.0`（`deepagents 0.7` 后端契约）。
+
+| 领域 | 改了什么 |
+|---|---|
+| Toolbox 搜索 | `GET /files/search?recursive=true` 支持递归 glob（`*.py`、`src/**/*.py`、花括号展开），仅返回常规文件，携带 `truncated` / `truncation_reason` 并完整执行 hardlock 与符号链接门禁；`GET /files/find?detail=true` 新增 `glob`、`ignore_case`、`max_count`、可重复 `exclude_dir` 及 `truncated`。不传新参数时两接口完全保持原样 |
+| LangChain SDK | `langchain-sandrpod 0.3.0`（已发布 PyPI，要求 `deepagents>=0.7.49`）：将异步文件方法指回文件 API 以避免绕过权限门禁，对齐 `write`/`read`/`execute`/`grep`/`glob` 的 0.7 契约，对旧版 toolbox 自动客户端降级，并在 CI 中跑 LangChain 沙箱一致性套件 |
+
 ## 0.13.18
 
 一处修复，针对员工机与托盘部署：超时的同意对话框可能迟迟不返回。

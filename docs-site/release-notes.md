@@ -5,6 +5,15 @@ description: What each release changed, and which of those changes break somethi
 
 # Release notes
 
+## 0.13.19
+
+Recursive file search in the toolbox, and `langchain-sandrpod 0.3.0` aligned with the `deepagents 0.7` backend contract.
+
+| Area | What changed |
+|---|---|
+| Toolbox search | `GET /files/search?recursive=true` supports recursive globs (`*.py`, `src/**/*.py`, brace expansion) returning regular files only, with `truncated` / `truncation_reason` and full hardlock/symlink gating; `GET /files/find?detail=true` adds `glob`, `ignore_case`, `max_count`, repeated `exclude_dir`, and `truncated`. Without the new query parameters both endpoints answer as before |
+| LangChain SDK | `langchain-sandrpod 0.3.0` (published on PyPI, requires `deepagents>=0.7.49`): routes async file ops back through the file API instead of `BaseSandbox`'s shell scripts, updates `write`/`read`/`execute`/`grep`/`glob` to the 0.7 contract, falls back cleanly on older toolboxes, and runs LangChain's sandbox conformance suite in CI |
+
 ## 0.13.18
 
 One fix, for employee-PC and tray deployments: a consent dialog that timed out
